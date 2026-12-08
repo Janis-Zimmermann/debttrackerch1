@@ -1,0 +1,961 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { FormEvent } from 'react'
+import {
+  ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Camera, Check, ChevronDown, CircleHelp,
+  CalendarDays, Download, FileImage, FileText, HandCoins, Home, LogOut, Moon, Pencil, Plus, Search, Settings,
+  ShieldCheck, Sun, Users, Wallet, X,
+} from 'lucide-react'
+import { createWorker } from 'tesseract.js'
+import { supabase } from './lib/supabase'
+import type { Debt, ExternalContact, Payment, PrivateExternalDebt } from './lib/types'
+import {
+  analyzeReceipt, calculateShareCents, formatSharePercent, parseShareBasisPoints,
+  type ReceiptItem,
+} from './lib/receipt'
+import { centsToDecimal, parseCents } from './lib/installments'
+import InstallmentsPage from './components/InstallmentsPage'
+
+type Page = 'Übersicht' | 'Schulden' | 'Ratenzahlungen' | 'Freunde' | 'Belege' | 'Einstellungen'
+type InstallPrompt = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }> }
+type ReceiptSaveRequest = {
+  recipientType: 'friend' | 'external'
+  friendId: string
+  externalContactId: string
+  externalContactName: string
+  externalContactDescription: string
+  direction: 'owe' | 'owed'
+  globalShareBasisPoints: number
+  merchantName: string
+  purchasedOn: string
+  totalCents: number | null
+  extractedText: string
+  file: File
+  items: ReceiptItem[]
+}
+const navigation: { name: Page; icon: typeof Home }[] = [
+  { name: 'Übersicht', icon: Home },
+  { name: 'Schulden', icon: ArrowLeftRight },
+  { name: 'Ratenzahlungen', icon: CalendarDays },
+  { name: 'Freunde', icon: Users },
+  { name: 'Belege', icon: FileText },
+  { name: 'Einstellungen', icon: Settings },
+]
+
+const money = (amount: number) => new Intl.NumberFormat('de-CH', {
+  style: 'currency', currency: 'CHF', maximumFractionDigits: 2,
+}).format(amount)
+
+function formatSignedCents(value: number): string {
+  return `${value < 0 ? '-' : ''}${centsToDecimal(Math.abs(value))}`
+}
+
+function parseSignedCents(value: string): number | null {
+  const clean = value.trim()
+  const negative = clean.startsWith('-')
+  const cents = parseCents(negative ? clean.slice(1) : clean)
+  return cents === null ? null : negative ? -cents : cents
+}
+
+function App() {
+  const [page, setPage] = useState<Page>('Übersicht')
+  const [currentDate] = useState(() => new Date())
+  const [dark, setDark] = useState(() => localStorage.getItem('debttracker-theme-v2') !== 'light')
+  const [user, setUser] = useState<{ id: string; email?: string } | null>(null)
+  const [debts, setDebts] = useState<Debt[]>([])
+  const [privateExternalDebts, setPrivateExternalDebts] = useState<PrivateExternalDebt[]>([])
+  const [externalContacts, setExternalContacts] = useState<ExternalContact[]>([])
+  const [loading, setLoading] = useState(Boolean(supabase))
+  const [authError, setAuthError] = useState('')
+  const [authBusy, setAuthBusy] = useState(false)
+  const [signUp, setSignUp] = useState(false)
+  const [modalOpen, setModalOpen] = useState(false)
+  const [editingDebt, setEditingDebt] = useState<Debt | null>(null)
+  const [notice, setNotice] = useState('')
+  const [friendIds, setFriendIds] = useState<string[]>([])
+  const [friendNames, setFriendNames] = useState<Record<string, string>>({})
+  const [profileName, setProfileName] = useState('')
+  const [invitations, setInvitations] = useState<{ id: string; invitee_email: string; status: string; expires_at: string }[]>([])
+  const [createdInviteLink, setCreatedInviteLink] = useState('')
+  const [installPrompt, setInstallPrompt] = useState<InstallPrompt | null>(null)
+  const [scanRequest, setScanRequest] = useState(0)
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+    localStorage.setItem('debttracker-theme-v2', dark ? 'dark' : 'light')
+  }, [dark])
+
+  useEffect(() => {
+    const handleInstallPrompt = (event: Event) => {
+      event.preventDefault()
+      setInstallPrompt(event as InstallPrompt)
+    }
+    window.addEventListener('beforeinstallprompt', handleInstallPrompt)
+    return () => window.removeEventListener('beforeinstallprompt', handleInstallPrompt)
+  }, [])
+
+  useEffect(() => {
+    if (!supabase) return
+    let active = true
+    supabase.auth.getSession().then(({ data, error }) => {
+      if (!active) return
+      if (error) setAuthError(error.message)
+      setUser(data.session?.user ? { id: data.session.user.id, email: data.session.user.email } : null)
+      setLoading(false)
+    })
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ? { id: session.user.id, email: session.user.email } : null)
+      if (!session?.user) {
+        setDebts([])
+        setPrivateExternalDebts([])
+        setExternalContacts([])
+        setFriendIds([])
+        setFriendNames({})
+        setProfileName('')
+        setInvitations([])
+      }
+    })
+    return () => { active = false; listener.subscription.unsubscribe() }
+  }, [])
+
+  useEffect(() => {
+    if (!supabase || !user) return
+    const client = supabase
+    let active = true
+    const refreshDebts = async () => {
+      const { data, error } = await client.from('debts').select('*').order('created_at', { ascending: false })
+      if (!active) return
+      if (error) setNotice(`Schulden konnten nicht geladen werden: ${error.message}`)
+      else setDebts((data ?? []) as Debt[])
+    }
+    void refreshDebts()
+    const channel = client.channel(`debts-${user.id}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'debts' }, () => { void refreshDebts() })
+      .subscribe((status) => {
+        if (status === 'CHANNEL_ERROR' && active) setNotice('Live-Synchronisierung der Schulden ist fehlgeschlagen.')
+      })
+    return () => { active = false; void client.removeChannel(channel) }
+  }, [user])
+
+  useEffect(() => {
+    if (!supabase || !user) return
+    const client = supabase
+    let active = true
+    const loadExternal = async () => {
+      const [debtsResult, contactsResult] = await Promise.all([
+        client.from('private_external_debts').select('*').order('created_at', { ascending: false }),
+        client.from('external_contacts').select('*').order('name'),
+      ])
+      if (!active) return
+      if (debtsResult.error) setNotice(`Private externe Schulden konnten nicht geladen werden: ${debtsResult.error.message}`)
+      else setPrivateExternalDebts((debtsResult.data ?? []) as PrivateExternalDebt[])
+      if (contactsResult.error) setNotice(`Externe Kontakte konnten nicht geladen werden: ${contactsResult.error.message}`)
+      else setExternalContacts((contactsResult.data ?? []) as ExternalContact[])
+    }
+    void loadExternal()
+    const channel = client.channel(`private-external-debts-${user.id}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'private_external_debts', filter: `owner_id=eq.${user.id}` }, () => { void loadExternal() })
+      .subscribe((status) => {
+        if (status === 'CHANNEL_ERROR' && active) setNotice('Private externe Schulden konnten nicht live synchronisiert werden.')
+      })
+    return () => { active = false; void client.removeChannel(channel) }
+  }, [user])
+
+  useEffect(() => {
+    if (!supabase || !user) return
+    const client = supabase
+    let active = true
+    const loadFriends = async () => {
+      const { data: links, error: linksError } = await client.from('friendships')
+        .select('user_a,user_b').or(`user_a.eq.${user.id},user_b.eq.${user.id}`)
+      if (!active) return
+      if (linksError) { setNotice(`Freunde konnten nicht geladen werden: ${linksError.message}`); return }
+      const ids = (links ?? []).map((link) => link.user_a === user.id ? link.user_b : link.user_a)
+      setFriendIds(ids)
+      if (ids.length) {
+        const { data: profiles, error: profilesError } = await client.from('profiles').select('id,display_name').in('id', ids)
+        if (!active) return
+        if (profilesError) setNotice(`Profile konnten nicht geladen werden: ${profilesError.message}`)
+        else setFriendNames(Object.fromEntries((profiles ?? []).map((profile) => [profile.id, profile.display_name])))
+      }
+      const { data: invites, error: invitesError } = await client.from('friend_invitations')
+        .select('id,invitee_email,status,expires_at').eq('inviter_id', user.id).order('created_at', { ascending: false })
+      if (!active) return
+      if (invitesError) setNotice(`Einladungen konnten nicht geladen werden: ${invitesError.message}`)
+      else setInvitations(invites ?? [])
+    }
+    void loadFriends()
+    const channel = client.channel(`friends-${user.id}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'friendships' }, () => { void loadFriends() })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'friend_invitations' }, () => { void loadFriends() })
+      .subscribe((status) => {
+        if (status === 'CHANNEL_ERROR' && active) setNotice('Freundesliste konnte nicht live synchronisiert werden.')
+      })
+    return () => { active = false; void client.removeChannel(channel) }
+  }, [user])
+
+  useEffect(() => {
+    if (!supabase || !user) return
+    let active = true
+    supabase.from('profiles').select('display_name').eq('id', user.id).single().then(({ data, error }) => {
+      if (!active) return
+      if (error) setNotice(`Profil konnte nicht geladen werden: ${error.message}`)
+      else setProfileName(data.display_name)
+    })
+    return () => { active = false }
+  }, [user])
+
+  useEffect(() => {
+    if (!supabase || !user) return
+    const client = supabase
+    const token = new URLSearchParams(window.location.search).get('invite')
+    if (!token) return
+    const accept = async () => {
+      try {
+        const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token))
+        const tokenHash = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
+        const { error } = await client.rpc('accept_friend_invitation', { p_token_hash: tokenHash })
+        if (error) setNotice(`Einladung konnte nicht angenommen werden: ${error.message}`)
+        else { setPage('Freunde'); setNotice('Freundschaft bestätigt. Ihr könnt jetzt gemeinsame Schulden erfassen.') }
+      } catch (reason) {
+        setNotice(`Einladung konnte nicht geprüft werden: ${reason instanceof Error ? reason.message : String(reason)}`)
+      } finally {
+        const url = new URL(window.location.href)
+        url.searchParams.delete('invite')
+        window.history.replaceState({}, '', url)
+      }
+    }
+    void accept()
+  }, [user])
+
+  const totals = useMemo(() => {
+    const result = debts.reduce((summary, debt) => {
+      if (debt.status !== 'confirmed') return summary
+      const remaining = Math.max(0, Number(debt.amount) - Number(debt.paid_amount ?? 0))
+      if (debt.creditor_id === user?.id) summary.owed += remaining
+      else summary.owe += remaining
+      return summary
+    }, { owed: 0, owe: 0 })
+    privateExternalDebts.filter((debt) => debt.status === 'open').forEach((debt) => {
+      const remaining = Math.max(0, Number(debt.amount) - Number(debt.paid_amount))
+      if (debt.direction === 'owed') result.owed += remaining
+      else result.owe += remaining
+    })
+    return result
+  }, [debts, privateExternalDebts, user])
+  const personNames = useMemo(() => ({
+    ...friendNames,
+    ...Object.fromEntries(externalContacts.map((contact) => [`external:${contact.id}`, contact.name])),
+  }), [externalContacts, friendNames])
+  const personTotals = useMemo(() => {
+    const balances = new Map<string, { owed: number; owe: number }>()
+    debts.filter((debt) => debt.status === 'confirmed').forEach((debt) => {
+      const personId = debt.debtor_id === user?.id ? debt.creditor_id : debt.debtor_id
+      const balance = balances.get(personId) ?? { owed: 0, owe: 0 }
+      const remaining = Math.max(0, Number(debt.amount) - Number(debt.paid_amount ?? 0))
+      if (debt.creditor_id === user?.id) balance.owed += remaining
+      else balance.owe += remaining
+      balances.set(personId, balance)
+    })
+    privateExternalDebts.filter((debt) => debt.status === 'open').forEach((debt) => {
+      const personId = `external:${debt.contact_id}`
+      const balance = balances.get(personId) ?? { owed: 0, owe: 0 }
+      const remaining = Math.max(0, Number(debt.amount) - Number(debt.paid_amount))
+      if (debt.direction === 'owed') balance.owed += remaining
+      else balance.owe += remaining
+      balances.set(personId, balance)
+    })
+    return Array.from(balances.entries())
+  }, [debts, privateExternalDebts, user])
+
+  const handleAuth = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!supabase) return
+    setAuthError('')
+    setAuthBusy(true)
+    const values = new FormData(event.currentTarget)
+    const email = String(values.get('email') ?? '')
+    const password = String(values.get('password') ?? '')
+    const result = signUp
+      ? await supabase.auth.signUp({ email, password, options: { emailRedirectTo: window.location.href } })
+      : await supabase.auth.signInWithPassword({ email, password })
+    if (result.error) setAuthError(result.error.message)
+    else if (signUp && !result.data.session) setAuthError('Bitte bestätige deine E-Mail-Adresse über den Link in deinem Posteingang.')
+    setAuthBusy(false)
+  }
+
+  const saveReceiptDebts = async (request: ReceiptSaveRequest): Promise<string | null> => {
+    if (!supabase || !user) return 'Bitte melde dich erneut an.'
+    const client = supabase
+    const selected = request.items.filter((item) => item.selected)
+    if (!request.file || !selected.length || selected.some((item) =>
+      !Number.isSafeInteger(item.amountCents) || item.amountCents === null
+      || !item.description.trim() || !Number.isFinite(Number(item.quantity)) || Number(item.quantity) <= 0
+    )) return 'Wähle mindestens ein Produkt mit gültigem Betrag, Namen und Menge.'
+    if (request.recipientType === 'friend' && !friendIds.includes(request.friendId)) return 'Wähle einen verknüpften DebtTracker-Freund.'
+    if (request.recipientType === 'external' && !request.externalContactId && !request.externalContactName.trim()) return 'Gib den Namen der externen Person oder Organisation ein.'
+    const withShares = request.items.map((item) => {
+      const basisPoints = item.shareBasisPoints ?? request.globalShareBasisPoints
+      return {
+        ...item,
+        shareBasisPoints: item.selected ? basisPoints : null,
+        shareAmountCents: item.selected && item.amountCents !== null
+          ? calculateShareCents(item.amountCents, basisPoints)
+          : 0,
+      }
+    })
+    const debtCents = withShares.filter((item) => item.selected).reduce((sum, item) => sum + (item.shareAmountCents ?? 0), 0)
+    if (!Number.isSafeInteger(debtCents) || debtCents <= 0) return 'Der ausgewählte Anteil muss grösser als CHF 0.00 sein.'
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(request.file.type) || request.file.size > 10 * 1024 * 1024) {
+      return 'Bitte wähle ein JPEG-, PNG- oder WebP-Bild unter 10 MB.'
+    }
+
+    const storagePath = `${user.id}/${crypto.randomUUID()}-${request.file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`
+    const { error: uploadError } = await client.storage.from('receipts').upload(storagePath, request.file, {
+      contentType: request.file.type,
+      upsert: false,
+    })
+    if (uploadError) return `Beleg konnte nicht sicher gespeichert werden: ${uploadError.message}`
+    const { data: receipt, error: receiptError } = await client.from('receipts').insert({
+      owner_id: user.id,
+      storage_path: storagePath,
+      extracted_text: request.extractedText,
+      merchant_name: request.merchantName.trim().slice(0, 120),
+      purchased_on: request.purchasedOn || null,
+      total_amount: request.totalCents === null ? null : centsToDecimal(request.totalCents),
+    }).select('id').single()
+    if (receiptError) {
+      const { error: cleanupError } = await client.storage.from('receipts').remove([storagePath])
+      return `Beleg konnte nicht gespeichert werden: ${receiptError.message}${cleanupError ? ` (Datei-Bereinigung fehlgeschlagen: ${cleanupError.message})` : ''}`
+    }
+
+    const itemPayload = withShares.map((item, index) => ({
+      description: item.description.trim(),
+      kind: item.kind,
+      quantity: item.quantity,
+      unitPriceCents: item.unitPriceCents,
+      amountCents: item.amountCents,
+      selected: item.selected,
+      shareBasisPoints: item.shareBasisPoints,
+      shareAmountCents: item.shareAmountCents,
+      position: index,
+    }))
+    const description = [request.merchantName.trim(), selected.map((item) => item.description.trim()).join(', ')]
+      .filter(Boolean).join(' · ').slice(0, 240)
+    const occurredOn = request.purchasedOn || new Date().toISOString().slice(0, 10)
+    const result = request.recipientType === 'friend'
+      ? await client.rpc('create_shared_receipt_debt', {
+        p_receipt_id: receipt.id,
+        p_other_user_id: request.friendId,
+        p_direction: request.direction,
+        p_description: description,
+        p_occurred_on: occurredOn,
+        p_items: itemPayload,
+      })
+      : await client.rpc('create_private_receipt_debt', {
+        p_receipt_id: receipt.id,
+        p_contact_id: request.externalContactId || null,
+        p_contact_name: request.externalContactName.trim() || null,
+        p_contact_description: request.externalContactDescription.trim(),
+        p_direction: request.direction,
+        p_description: description,
+        p_occurred_on: occurredOn,
+        p_items: itemPayload,
+      })
+
+    if (result.error) {
+      const cleanupProblems: string[] = []
+      const { error: metadataError } = await client.from('receipts').delete().eq('id', receipt.id)
+      if (metadataError) cleanupProblems.push(metadataError.message)
+      const { error: fileError } = await client.storage.from('receipts').remove([storagePath])
+      if (fileError) cleanupProblems.push(fileError.message)
+      return `Schuld konnte nicht gespeichert werden: ${result.error.message}${cleanupProblems.length ? ` (Bereinigung fehlgeschlagen: ${cleanupProblems.join('; ')})` : ''}`
+    }
+
+    if (request.recipientType === 'friend') {
+      setDebts((current) => [result.data as Debt, ...current])
+      setNotice('Schuld erstellt. Sie wartet auf die Bestätigung der anderen Person.')
+    } else {
+      const savedDebt = result.data as PrivateExternalDebt
+      setPrivateExternalDebts((current) => [savedDebt, ...current])
+      if (!externalContacts.some((contact) => contact.id === savedDebt.contact_id)) {
+        setExternalContacts((current) => [...current, {
+          id: savedDebt.contact_id,
+          owner_id: user.id,
+          name: request.externalContactName.trim(),
+          description: request.externalContactDescription.trim(),
+          created_at: new Date().toISOString(),
+        }])
+      }
+      setNotice('Private Schuld gespeichert.')
+    }
+    return null
+  }
+
+  const createDebt = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!supabase || !user) return
+    const form = new FormData(event.currentTarget)
+    const amount = Number(form.get('amount'))
+    if (editingDebt) {
+      if (!Number.isFinite(amount) || amount <= 0) { setNotice('Bitte gib einen gültigen Betrag ein.'); return }
+      const { data, error } = await supabase.rpc('update_pending_debt', {
+        p_debt_id: editingDebt.id,
+        p_amount: amount,
+        p_description: String(form.get('description') ?? '').trim(),
+        p_occurred_on: String(form.get('date') ?? ''),
+      })
+      if (error) setNotice(`Schuld konnte nicht bearbeitet werden: ${error.message}`)
+      else {
+        setDebts((current) => current.map((item) => item.id === editingDebt.id ? data as Debt : item))
+        setModalOpen(false)
+        setEditingDebt(null)
+        setNotice('Die ausstehende Schuld wurde aktualisiert.')
+      }
+      return
+    }
+    const otherUserId = String(form.get('person') ?? '').trim()
+    const direction = String(form.get('direction'))
+    if (!Number.isFinite(amount) || amount <= 0 || !otherUserId || otherUserId === user.id) {
+      setNotice('Bitte gib einen gültigen Betrag und die Benutzer-ID einer anderen Person ein.')
+      return
+    }
+    const { data, error } = await supabase.from('debts').insert({
+      creditor_id: direction === 'owed' ? user.id : otherUserId,
+      debtor_id: direction === 'owed' ? otherUserId : user.id,
+      created_by: user.id,
+      amount,
+      paid_amount: 0,
+      currency: 'CHF',
+      description: String(form.get('description') ?? '').trim(),
+      status: 'pending',
+      occurred_on: String(form.get('date') ?? new Date().toISOString().slice(0, 10)),
+    }).select().single()
+    if (error) setNotice(`Schuld konnte nicht gespeichert werden: ${error.message}`)
+    else {
+      setDebts((current) => [data as Debt, ...current])
+      setModalOpen(false)
+      setNotice('Die Schuld wurde erstellt und wartet auf Bestätigung.')
+    }
+  }
+
+  const updateDebtStatus = async (debt: Debt, status: 'confirmed' | 'rejected') => {
+    if (!supabase) return
+    const { data, error } = await supabase.rpc('respond_to_debt', { p_debt_id: debt.id, p_accept: status === 'confirmed' })
+    if (error) setNotice(`Status konnte nicht geändert werden: ${error.message}`)
+    else setDebts((current) => current.map((item) => item.id === debt.id ? data as Debt : item))
+  }
+
+  const deleteDebt = async (debt: Debt) => {
+    if (!supabase || !window.confirm('Möchtest du diese ausstehende Schuld wirklich löschen?')) return
+    const { error } = await supabase.rpc('delete_pending_debt', { p_debt_id: debt.id })
+    if (error) setNotice(`Schuld konnte nicht gelöscht werden: ${error.message}`)
+    else { setDebts((current) => current.filter((item) => item.id !== debt.id)); setNotice('Die ausstehende Schuld wurde gelöscht.') }
+  }
+
+  const recordPayment = async (debtId: string, amount: number, note: string) => {
+    if (!supabase) return 'Supabase ist nicht konfiguriert.'
+    const { error } = await supabase.rpc('record_payment', { p_debt_id: debtId, p_amount: amount, p_note: note })
+    if (error) return error.message
+    const { data, error: loadError } = await supabase.from('debts').select('*').eq('id', debtId).single()
+    if (loadError) return `Zahlung wurde gespeichert, aber der aktuelle Stand konnte nicht geladen werden: ${loadError.message}`
+    setDebts((current) => current.map((item) => item.id === debtId ? data as Debt : item))
+    return null
+  }
+
+  const saveProfileName = async (name: string) => {
+    if (!supabase || !user) return 'Bitte melde dich erneut an.'
+    const cleanName = name.trim()
+    if (!cleanName || cleanName.length > 80) return 'Der Name muss zwischen 1 und 80 Zeichen lang sein.'
+    const { error } = await supabase.from('profiles').update({ display_name: cleanName }).eq('id', user.id)
+    if (error) return error.message
+    setProfileName(cleanName)
+    return null
+  }
+
+  const sendFriendInvite = async (email: string) => {
+    if (!supabase) return 'Supabase ist nicht konfiguriert.'
+    const client = supabase
+    const tokenBytes = crypto.getRandomValues(new Uint8Array(32))
+    const token = Array.from(tokenBytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token))
+    const tokenHash = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
+    const { error } = await client.rpc('create_friend_invitation', { p_email: email, p_token_hash: tokenHash })
+    if (error) { setNotice(`Einladung konnte nicht erstellt werden: ${error.message}`); return error.message }
+    const url = new URL(window.location.href)
+    url.searchParams.set('invite', token)
+    setCreatedInviteLink(url.toString())
+    setNotice('Einladungslink erstellt. Er ist 7 Tage gültig.')
+    const refreshed = await client.from('friend_invitations').select('id,invitee_email,status,expires_at').eq('inviter_id', user?.id).order('created_at', { ascending: false })
+    if (refreshed.error) setNotice(`Einladung wurde erstellt, Liste konnte aber nicht aktualisiert werden: ${refreshed.error.message}`)
+    else setInvitations(refreshed.data ?? [])
+    return null
+  }
+
+  const signOut = async () => {
+    if (!supabase) return
+    const { error } = await supabase.auth.signOut()
+    if (error) setNotice(`Abmelden fehlgeschlagen: ${error.message}`)
+  }
+
+  const exportData = () => {
+    const blob = new Blob([JSON.stringify(debts, null, 2)], { type: 'application/json' })
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(blob)
+    link.download = 'debttracker-export.json'
+    link.click()
+    URL.revokeObjectURL(link.href)
+  }
+
+  const installApp = async () => {
+    if (!installPrompt) return
+    await installPrompt.prompt()
+    await installPrompt.userChoice
+    setInstallPrompt(null)
+  }
+  const openScanner = () => {
+    setPage('Belege')
+    setScanRequest((value) => value + 1)
+  }
+
+  if (!supabase) return <SetupScreen currentYear={currentDate.getFullYear()} />
+  if (loading && !user) return <div className="loading-screen"><div className="brand-mark"><Wallet size={23} /></div><p>DebtTracker wird geladen …</p></div>
+  if (!user) return (
+    <div className="auth-page">
+      <div className="auth-brand"><Brand /></div>
+      <div className="auth-layout">
+        <section className="auth-intro">
+          <div className="eyebrow"><span className="live-dot" /> PRIVAT. ÜBERSICHTLICH. FAIR.</div>
+          <h1>Geld unter<br />Freunden. <span>Geklärt.</span></h1>
+          <p>Behalte den Überblick, ohne dass Geld zwischen euch steht. Einfach, transparent und nur für euch beide.</p>
+          <div className="auth-points">
+            <div><ShieldCheck size={18} /> Deine Daten bleiben privat</div>
+            <div><HandCoins size={18} /> Gemeinsame Schulden, fair bestätigt</div>
+            <div><FileImage size={18} /> Kassenbelege direkt erfassen</div>
+          </div>
+          <div className="intro-note"><span className="note-avatar">D</span><span>Dein digitales Notizbuch<br /><strong>für alles, was noch offen ist.</strong></span></div>
+        </section>
+        <form className="auth-card" onSubmit={handleAuth}>
+          <div className="auth-card-icon"><Wallet size={22} /></div>
+          <h2>{signUp ? 'Konto erstellen' : 'Schön, dass du da bist'}</h2>
+          <p>{signUp ? 'Erstelle dein kostenloses Konto.' : 'Melde dich an, um fortzufahren.'}</p>
+          <label>E-Mail-Adresse<input name="email" type="email" autoComplete="email" placeholder="du@beispiel.ch" required /></label>
+          <label>Passwort<input name="password" type="password" autoComplete={signUp ? 'new-password' : 'current-password'} minLength={8} placeholder="Mindestens 8 Zeichen" required /></label>
+          {authError && <p className="form-error" role="alert">{authError}</p>}
+          <button className="button button-primary auth-submit" disabled={authBusy}>{authBusy ? 'Einen Moment …' : signUp ? 'Kostenloses Konto erstellen' : 'Anmelden'}<span>→</span></button>
+          <div className="auth-toggle">{signUp ? 'Schon registriert?' : 'Noch kein Konto?'} <button type="button" onClick={() => { setSignUp(!signUp); setAuthError('') }}>{signUp ? 'Anmelden' : 'Konto erstellen'}</button></div>
+          <div className="auth-secure"><ShieldCheck size={14} /> Verschlüsselt und sicher mit Supabase</div>
+        </form>
+      </div>
+      <div className="auth-footer"><span>© {currentDate.getFullYear()} DebtTracker</span><span>Einfach fair bleiben.</span></div>
+    </div>
+  )
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <Brand />
+        <div className="workspace-label">MENÜ</div>
+        <nav className="side-nav" aria-label="Hauptnavigation">
+          {navigation.map(({ name, icon: Icon }) => <button key={name} className={page === name ? 'nav-item active' : 'nav-item'} onClick={() => setPage(name)}><Icon size={18} strokeWidth={1.8} /><span>{name}</span>{name === 'Schulden' && debts.filter((debt) => debt.status === 'pending').length > 0 && <span className="nav-count">{debts.filter((debt) => debt.status === 'pending').length}</span>}</button>)}
+        </nav>
+        <div className="sidebar-bottom">
+          <div className="privacy-card"><div className="privacy-icon"><ShieldCheck size={17} /></div><strong>Deine Daten bleiben deine.</strong><p>Nur du und die beteiligten Personen haben Zugriff.</p></div>
+          <button className="profile-button" onClick={() => setPage('Einstellungen')}><span className="profile-avatar">{user.email?.slice(0, 1).toUpperCase() ?? 'D'}</span><span className="profile-text"><strong>{user.email}</strong><small>Persönliches Konto</small></span><ChevronDown size={16} /></button>
+        </div>
+      </aside>
+      <main className="main-area">
+        <header className="topbar"><div className="breadcrumb"><span>DebtTracker</span><span className="crumb-slash">/</span><strong>{page}</strong></div><div className="top-actions"><span className="today-label">{new Intl.DateTimeFormat('de-CH', { dateStyle: 'medium' }).format(currentDate)}</span>{installPrompt && <button className="install-button" onClick={installApp}><Download size={15} /> Installieren</button>}<button className="icon-button" aria-label="Design wechseln" onClick={() => setDark(!dark)}>{dark ? <Sun size={18} /> : <Moon size={18} />}</button><span className="top-avatar">{user.email?.slice(0, 1).toUpperCase() ?? 'D'}</span></div></header>
+        <div className="page-content">
+          {page === 'Übersicht' && <Dashboard debts={debts} userId={user.id} friendNames={personNames} personTotals={personTotals} totals={totals} setPage={setPage} openScanner={openScanner} openCreate={() => { setEditingDebt(null); setModalOpen(true) }} />}
+          {page === 'Schulden' && <><DebtList debts={debts} userId={user.id} friendNames={friendNames} openCreate={() => { setEditingDebt(null); setModalOpen(true) }} onEdit={(debt) => { setEditingDebt(debt); setModalOpen(true) }} onDelete={deleteDebt} updateStatus={updateDebtStatus} recordPayment={recordPayment} /><PrivateExternalDebtsSection debts={privateExternalDebts} contacts={externalContacts} onOpenPlans={() => setPage('Ratenzahlungen')} /></>}
+          {page === 'Ratenzahlungen' && <InstallmentsPage userId={user.id} friends={friendIds.map((id) => ({ id, name: friendNames[id] ?? id }))} debts={debts} externalContacts={externalContacts} privateExternalDebts={privateExternalDebts} />}
+          {page === 'Freunde' && <FriendsPage friendIds={friendIds} friendNames={friendNames} invitations={invitations} inviteLink={createdInviteLink} onInvite={sendFriendInvite} />}
+          {page === 'Belege' && <ReceiptsPage friends={friendIds.map((id) => ({ id, name: friendNames[id] ?? id }))} externalContacts={externalContacts} scanRequest={scanRequest} onScanRequestHandled={() => setScanRequest(0)} onSave={saveReceiptDebts} onGoFriends={() => setPage('Freunde')} />}
+          {page === 'Einstellungen' && <SettingsPage key={profileName} email={user.email ?? ''} profileName={profileName} onSaveName={saveProfileName} dark={dark} setDark={setDark} onExport={exportData} onSignOut={signOut} />}
+        </div>
+      </main>
+      <nav className="mobile-nav" aria-label="Mobile Navigation">{navigation.slice(0, 5).map(({ name, icon: Icon }) => <button key={name} className={page === name ? 'mobile-nav-item active' : 'mobile-nav-item'} onClick={() => setPage(name)}><Icon size={20} /><span>{name === 'Übersicht' ? 'Start' : name === 'Ratenzahlungen' ? 'Raten' : name}</span></button>)}</nav>
+      {page === 'Übersicht' && <button className="camera-fab" type="button" onClick={openScanner} aria-label="Kassenzettel scannen"><Camera size={22} strokeWidth={2} /></button>}
+      {modalOpen && <DebtModal friends={friendIds.map((id) => ({ id, name: friendNames[id] ?? id }))} userId={user.id} debt={editingDebt} onClose={() => { setModalOpen(false); setEditingDebt(null) }} onSubmit={createDebt} onGoFriends={() => { setModalOpen(false); setPage('Freunde') }} />}
+      {notice && <div className="toast" role="status">{notice}<button aria-label="Meldung schliessen" onClick={() => setNotice('')}><X size={15} /></button></div>}
+    </div>
+  )
+}
+
+function Brand() {
+  return <div className="brand"><div className="brand-mark"><Wallet size={21} strokeWidth={2} /></div><span>debt<span className="brand-light">tracker</span><small>SWISS FINANCES, SIMPLY.</small></span></div>
+}
+
+function SetupScreen({ currentYear }: { currentYear: number }) {
+  return <main className="setup-page">
+    <div className="setup-top"><Brand /><span className="setup-free"><span className="live-dot" /> KOSTENLOS & PRIVAT</span></div>
+    <section className="setup-hero">
+      <div className="eyebrow"><span className="live-dot" /> DEIN GELD. DEIN ÜBERBLICK.</div>
+      <h1>Geld unter Freunden.<br /><span>Geklärt.</span></h1>
+      <p className="setup-lead">Alle offenen Beträge an einem Ort. Transparent, fair und ganz ohne unangenehme Nachfragen.</p>
+      <div className="setup-card">
+        <div className="setup-card-head"><span className="setup-icon"><Settings size={19} /></span><div><h2>Fast bereit für dich</h2><p>Verbinde dein kostenloses Supabase-Projekt, um loszulegen.</p></div></div>
+        <ol className="setup-steps">
+          <li><span>1</span><div><strong>Supabase-Projekt erstellen</strong><small>Kostenlos unter supabase.com/dashboard</small></div><Check size={16} /></li>
+          <li><span>2</span><div><strong>Datenbank-Migration ausführen</strong><small>SQL aus supabase/migrations/ im SQL Editor ausführen</small></div><ChevronDown size={16} /></li>
+          <li><span>3</span><div><strong>Umgebungsvariablen setzen</strong><small>URL und anon key in deiner .env.local eintragen</small></div><ChevronDown size={16} /></li>
+        </ol>
+        <div className="setup-callout"><CircleHelp size={17} /><span>Die Anleitung findest du vollständig in der <strong>README.md</strong>. Deine Daten bleiben privat und werden nicht mit Beispieldaten befüllt.</span></div>
+      </div>
+      <div className="setup-features"><span><ShieldCheck size={16} /> Privat & sicher</span><span><HandCoins size={16} /> Fair bestätigt</span><span><FileImage size={16} /> Belege scannen</span></div>
+    </section>
+    <footer className="setup-footer"><span>© {currentYear} DebtTracker</span><span>Entwickelt für faire Freundschaften.</span></footer>
+  </main>
+}
+
+function Dashboard({ debts, userId, friendNames, personTotals, totals, setPage, openCreate, openScanner }: {
+  debts: Debt[]; userId: string; friendNames: Record<string, string>; totals: { owed: number; owe: number };
+  personTotals: [string, { owed: number; owe: number }][]
+  setPage: (page: Page) => void; openCreate: () => void; openScanner: () => void
+}) {
+  const pending = debts.filter((debt) => debt.status === 'pending')
+  const recent = debts.slice(0, 5)
+  return <div className="dashboard-page">
+    <div className="welcome-row"><div><div className="eyebrow">DEIN PERSÖNLICHER ÜBERBLICK</div><h1>Alles im Blick.</h1><p>Schulden fair festhalten. Freundschaften entspannt halten.</p></div><button className="button button-primary" onClick={openCreate}><Plus size={17} /> Neue Schuld erfassen</button></div>
+    <section className="balance-grid">
+      <article className="balance-card balance-green"><div className="balance-top"><span className="balance-label">Mir wird geschuldet</span><span className="balance-icon"><ArrowDownLeft size={18} /></span></div><strong>{money(totals.owed)}</strong><small>Bestätigte offene Beträge</small><div className="balance-spark spark-green"><i /><i /><i /><i /><i /><i /><i /><i /><i /><i /></div></article>
+      <article className="balance-card balance-orange"><div className="balance-top"><span className="balance-label">Ich schulde</span><span className="balance-icon"><ArrowUpRight size={18} /></span></div><strong>{money(totals.owe)}</strong><small>Bestätigte offene Beträge</small><div className="balance-spark spark-orange"><i /><i /><i /><i /><i /><i /><i /><i /><i /><i /></div></article>
+      <article className="balance-card balance-dark"><div className="balance-top"><span className="balance-label">Ausstehende Bestätigung</span><span className="balance-icon"><ArrowLeftRight size={18} /></span></div><strong>{pending.length.toString().padStart(2, '0')} <em>offen</em></strong><small>Warten auf Antwort</small><button className="balance-link" onClick={() => setPage('Schulden')}>Alle ansehen <span>→</span></button></article>
+    </section>
+    <section className="dashboard-lower">
+      <div className="content-card transactions-card"><div className="section-heading"><div><h2>Letzte Aktivitäten</h2><p>Deine aktuellsten Schulden und Updates</p></div><button className="text-button" onClick={() => setPage('Schulden')}>Alle anzeigen <span>→</span></button></div>
+        {recent.length ? <div className="transaction-list">{recent.map((debt) => <TransactionRow key={debt.id} debt={debt} userId={userId} friendNames={friendNames} />)}</div> : <EmptyState title="Noch nichts offen" text="Erfasse eine Schuld, damit ihr beide den gleichen Überblick habt." action="Erste Schuld erfassen" onClick={openCreate} />}
+      </div>
+      <div className="right-column">
+        <div className="content-card quick-card"><div className="section-heading"><div><h2>Schnellzugriff</h2><p>Was möchtest du tun?</p></div></div><button onClick={openCreate}><span className="quick-icon quick-purple"><Plus size={17} /></span><span><strong>Schuld erfassen</strong><small>Betrag mit jemandem teilen</small></span><span className="quick-arrow">↗</span></button><button onClick={openScanner}><span className="quick-icon quick-green"><FileImage size={17} /></span><span><strong>Kassenbon scannen</strong><small>Artikel automatisch erkennen</small></span><span className="quick-arrow">↗</span></button><button onClick={() => setPage('Freunde')}><span className="quick-icon quick-blue"><Users size={17} /></span><span><strong>Freunde einladen</strong><small>Gemeinsam den Überblick halten</small></span><span className="quick-arrow">↗</span></button>{personTotals.length > 0 && <div className="person-summary"><div className="person-summary-title">OFFEN NACH PERSON</div>{personTotals.slice(0, 4).map(([id, amounts]) => { const net = amounts.owed - amounts.owe; return <div className="person-total-row" key={id}><span className="person-avatar">{(friendNames[id] ?? '?').slice(0, 1).toUpperCase()}</span><strong>{friendNames[id] || 'Freund'}</strong><span className={net > 0 ? 'amount-green' : net < 0 ? 'amount-orange' : ''}>{net === 0 ? money(0) : `${net > 0 ? '+' : '−'}${money(Math.abs(net))}`}</span></div> })}</div>}</div>
+        <div className="friendly-card"><div className="friendly-spark">✳</div><span>GUT ZU WISSEN</span><h3>Fairness fängt<br />mit Klarheit an.</h3><p>Jede neue Schuld muss von der anderen Person bestätigt werden. So bleibt alles transparent.</p><div className="friendly-foot"><ShieldCheck size={15} /> Nur für euch sichtbar</div></div>
+      </div>
+    </section>
+  </div>
+}
+
+function TransactionRow({ debt, userId, friendNames }: { debt: Debt; userId: string; friendNames?: Record<string, string> }) {
+  const owe = debt.debtor_id === userId
+  const personId = owe ? debt.creditor_id : debt.debtor_id
+  const person = friendNames?.[personId]
+  return <div className="transaction-row"><span className={`transaction-avatar ${owe ? 'avatar-orange' : 'avatar-green'}`}>{owe ? <ArrowUpRight size={17} /> : <ArrowDownLeft size={17} />}</span><div className="transaction-main"><strong>{debt.description || 'Ohne Beschreibung'}</strong><small>{person ? `${person} · ` : ''}{owe ? 'Du schuldest' : 'Dir wird geschuldet'} · {new Intl.DateTimeFormat('de-CH').format(new Date(debt.occurred_on))}</small></div><div className="transaction-amount"><strong className={owe ? 'amount-orange' : 'amount-green'}>{owe ? '−' : '+'}{money(Number(debt.amount))}</strong><StatusPill status={debt.status} /></div></div>
+}
+
+function StatusPill({ status }: { status: string }) {
+  const labels: Record<string, string> = { pending: 'Ausstehend', confirmed: 'Bestätigt', rejected: 'Abgelehnt', paid: 'Bezahlt' }
+  return <span className={`status-pill status-${status}`}>{labels[status] ?? status}</span>
+}
+
+function EmptyState({ title, text, action, onClick }: { title: string; text: string; action?: string; onClick?: () => void }) {
+  return <div className="empty-state"><div className="empty-icon"><Wallet size={21} /></div><strong>{title}</strong><p>{text}</p>{action && <button className="button button-secondary" onClick={onClick}><Plus size={15} />{action}</button>}</div>
+}
+
+function DebtList({ debts, userId, friendNames, openCreate, onEdit, onDelete, updateStatus, recordPayment }: {
+  debts: Debt[]; userId: string; friendNames: Record<string, string>; openCreate: () => void;
+  onEdit: (debt: Debt) => void; onDelete: (debt: Debt) => void
+  updateStatus: (debt: Debt, status: 'confirmed' | 'rejected') => void
+  recordPayment: (debtId: string, amount: number, note: string) => Promise<string | null>
+}) {
+  const [search, setSearch] = useState('')
+  const [filter, setFilter] = useState('all')
+  const [detail, setDetail] = useState<Debt | null>(null)
+  const visible = debts.filter((debt) => (filter === 'all' || debt.status === filter) && `${debt.description} ${debt.debtor_id} ${debt.creditor_id}`.toLowerCase().includes(search.toLowerCase()))
+  return <div className="subpage"><div className="subpage-heading"><div><div className="eyebrow">TRANSAKTIONSVERLAUF</div><h1>Schulden</h1><p>Alle offenen Beträge und vergangenen Transaktionen.</p></div><button className="button button-primary" onClick={openCreate}><Plus size={17} /> Neue Schuld erfassen</button></div>
+    <div className="content-card debt-table-card"><div className="table-toolbar"><label className="search-field"><Search size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Beschreibung oder Benutzer-ID suchen" /></label><select value={filter} onChange={(event) => setFilter(event.target.value)} aria-label="Nach Status filtern"><option value="all">Alle Status</option><option value="pending">Ausstehend</option><option value="confirmed">Bestätigt</option><option value="rejected">Abgelehnt</option><option value="paid">Bezahlt</option></select></div>
+      {visible.length ? <div className="debt-list">{visible.map((debt) => <div key={debt.id} className="debt-row"><TransactionRow debt={debt} userId={userId} friendNames={friendNames} /><div className="debt-actions"><button className="detail-button" onClick={() => setDetail(debt)}>Details & Zahlungen</button>{debt.status === 'pending' && debt.created_by === userId && <><button className="detail-button" onClick={() => onEdit(debt)}>Bearbeiten</button><button className="reject-button" onClick={() => onDelete(debt)}>Löschen</button></>}{debt.status === 'pending' && debt.created_by !== userId && <><button className="accept-button" onClick={() => updateStatus(debt, 'confirmed')}><Check size={14} /> Bestätigen</button><button className="reject-button" onClick={() => updateStatus(debt, 'rejected')}>Ablehnen</button></>}</div></div>)}</div> : <EmptyState title="Keine passenden Schulden" text={debts.length ? 'Passe die Suche oder den Filter an.' : 'Neue Schulden erscheinen hier, sobald du sie erfasst hast.'} action={!debts.length ? 'Schuld erfassen' : undefined} onClick={openCreate} />}
+    </div>
+    {detail && <DebtDetailsModal debt={debts.find((debt) => debt.id === detail.id) ?? detail} friendName={friendNames[detail.debtor_id === userId ? detail.creditor_id : detail.debtor_id]} onClose={() => setDetail(null)} onPayment={recordPayment} />}
+  </div>
+}
+
+function PrivateExternalDebtsSection({ debts, contacts, onOpenPlans }: {
+  debts: PrivateExternalDebt[]
+  contacts: ExternalContact[]
+  onOpenPlans: () => void
+}) {
+  if (!debts.length) return null
+  const contactNames = new Map(contacts.map((contact) => [contact.id, contact.name]))
+  return <section className="content-card external-debts-section">
+    <div className="section-heading"><div><h2>Private Schulden mit externen Kontakten</h2><p>Nur für dich sichtbar; diese Personen benötigen kein DebtTracker-Konto.</p></div></div>
+    <div className="external-debt-list">{debts.map((debt) => {
+      const remaining = Math.max(0, Number(debt.amount) - Number(debt.paid_amount))
+      const owes = debt.direction === 'owe'
+      return <article className="external-debt-row" key={debt.id}>
+        <span className={`transaction-avatar ${owes ? 'avatar-orange' : 'avatar-green'}`}>{owes ? <ArrowUpRight size={17} /> : <ArrowDownLeft size={17} />}</span>
+        <div className="external-debt-info"><strong>{contactNames.get(debt.contact_id) ?? 'Externe Person'} · {debt.description || 'Ohne Beschreibung'}</strong><small>{owes ? 'Du schuldest' : 'Dir wird geschuldet'} · {new Intl.DateTimeFormat('de-CH').format(new Date(debt.occurred_on))}</small></div>
+        <div className="external-debt-amount"><strong>{money(remaining)}</strong><small>{debt.status === 'paid' ? 'Bezahlt' : `von ${money(Number(debt.amount))} offen`}</small></div>
+        {debt.status === 'open' && <button className="detail-button" onClick={onOpenPlans}>Ratenplan</button>}
+      </article>
+    })}</div>
+  </section>
+}
+
+function DebtDetailsModal({ debt, friendName, onClose, onPayment }: {
+  debt: Debt
+  friendName?: string
+  onClose: () => void
+  onPayment: (debtId: string, amount: number, note: string) => Promise<string | null>
+}) {
+  const [payments, setPayments] = useState<Payment[]>([])
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [refresh, setRefresh] = useState(0)
+  useEffect(() => {
+    if (!supabase) return
+    const client = supabase
+    let active = true
+    client.from('payments').select('*').eq('debt_id', debt.id).order('created_at', { ascending: false })
+      .then(({ data, error: queryError }) => {
+        if (!active) return
+        if (queryError) setError(`Zahlungen konnten nicht geladen werden: ${queryError.message}`)
+        else setPayments((data ?? []) as Payment[])
+      })
+    return () => { active = false }
+  }, [debt.id, refresh])
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const form = event.currentTarget
+    const values = new FormData(form)
+    const amount = Number(values.get('amount'))
+    if (!Number.isFinite(amount) || amount <= 0) { setError('Gib einen gültigen Betrag ein.'); return }
+    setBusy(true); setError('')
+    const failure = await onPayment(debt.id, amount, String(values.get('note') ?? '').trim())
+    setBusy(false)
+    if (failure) setError(`Zahlung konnte nicht gespeichert werden: ${failure}`)
+    else { setRefresh((value) => value + 1); form.reset() }
+  }
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><section className="modal-card detail-modal"><div className="modal-heading"><div><div className="eyebrow">TRANSAKTIONSDETAILS</div><h2>{debt.description || 'Ohne Beschreibung'}</h2><p>{friendName || 'Freund'} · {new Intl.DateTimeFormat('de-CH').format(new Date(debt.occurred_on))}</p></div><button type="button" className="icon-button" onClick={onClose} aria-label="Schliessen"><X size={18} /></button></div>
+    <div className="detail-summary"><div><small>Ursprünglicher Betrag</small><strong>{money(Number(debt.amount))}</strong></div><div><small>Noch offen</small><strong>{money(Math.max(0, Number(debt.amount) - Number(debt.paid_amount)))}</strong></div><StatusPill status={debt.status} /></div>
+    <div className="payment-history"><h3>Zahlungsverlauf</h3>{payments.length ? payments.map((payment) => <div className="payment-row" key={payment.id}><span className="payment-check"><Check size={13} /></span><div><strong>{money(Number(payment.amount))}</strong><small>{new Intl.DateTimeFormat('de-CH', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(payment.created_at))}{payment.note ? ` · ${payment.note}` : ''}</small></div></div>) : <p className="no-payments">Noch keine Zahlungen erfasst.</p>}</div>
+    {debt.status === 'confirmed' && Number(debt.paid_amount) < Number(debt.amount) && <form className="payment-form" onSubmit={submit}><h3>Teilzahlung erfassen</h3><div className="payment-fields"><input aria-label="Zahlungsbetrag in CHF" name="amount" type="number" step="0.01" min="0.01" max={(Number(debt.amount) - Number(debt.paid_amount)).toFixed(2)} placeholder="Betrag in CHF" required /><input aria-label="Notiz zur Zahlung" name="note" maxLength={240} placeholder="Notiz (optional)" /><button className="button button-primary" disabled={busy}>{busy ? 'Speichern …' : 'Zahlung erfassen'}</button></div></form>}
+    {error && <p className="form-error detail-error">{error}</p>}
+  </section></div>
+}
+
+function DebtModal({ friends, userId, debt, onClose, onSubmit, onGoFriends }: {
+  friends: { id: string; name: string }[]
+  userId: string
+  debt: Debt | null
+  onClose: () => void
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void
+  onGoFriends: () => void
+}) {
+  const [direction, setDirection] = useState(debt && debt.creditor_id !== userId ? 'owe' : 'owed')
+  const [today] = useState(() => new Date().toISOString().slice(0, 10))
+  const otherPersonId = debt ? (debt.debtor_id === userId ? debt.creditor_id : debt.debtor_id) : ''
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><form className="modal-card" onSubmit={onSubmit}><div className="modal-heading"><div><div className="eyebrow">{debt ? 'TRANSAKTION BEARBEITEN' : 'NEUE TRANSAKTION'}</div><h2>{debt ? 'Schuld bearbeiten' : 'Schuld erfassen'}</h2><p>Die andere Person bestätigt den Betrag, bevor er zählt.</p></div><button type="button" className="icon-button" onClick={onClose} aria-label="Schliessen"><X size={18} /></button></div>
+    <div className="direction-toggle"><button type="button" disabled={Boolean(debt)} className={direction === 'owed' ? 'selected' : ''} onClick={() => setDirection('owed')}><ArrowDownLeft size={16} /> Mir wird geschuldet</button><button type="button" disabled={Boolean(debt)} className={direction === 'owe' ? 'selected' : ''} onClick={() => setDirection('owe')}><ArrowUpRight size={16} /> Ich schulde</button></div><input type="hidden" name="direction" value={direction} />
+    <label className="form-label">Betrag in CHF<div className="amount-input"><span>CHF</span><input name="amount" type="number" step="0.01" min="0.01" placeholder="0.00" defaultValue={debt?.amount} required /></div></label>
+    <label className="form-label">Person{friends.length ? <select className="friend-select" name="person" required defaultValue={otherPersonId} disabled={Boolean(debt)}><option value="" disabled>Freund auswählen</option>{friends.map((friend) => <option key={friend.id} value={friend.id}>{friend.name}</option>)}</select> : debt ? <input value={otherPersonId} disabled readOnly /> : <span className="no-friends"><small>Du hast noch keine Freunde verknüpft.</small><button type="button" className="text-button" onClick={onGoFriends}>Freund hinzufügen →</button></span>}</label>
+    <label className="form-label">Beschreibung<input name="description" placeholder="z. B. Abendessen, Konzertticket …" maxLength={240} defaultValue={debt?.description ?? ''} /></label>
+    <label className="form-label">Datum<input name="date" type="date" defaultValue={debt?.occurred_on ?? today} required /></label>
+    <div className="modal-foot"><button type="button" className="button button-secondary" onClick={onClose}>Abbrechen</button><button className="button button-primary" disabled={!debt && !friends.length}><Plus size={16} /> {debt ? 'Änderungen speichern' : 'Schuld erstellen'}</button></div>
+  </form></div>
+}
+
+function FriendsPage({ friendIds, friendNames, invitations, inviteLink, onInvite }: {
+  friendIds: string[]
+  friendNames: Record<string, string>
+  invitations: { id: string; invitee_email: string; status: string; expires_at: string }[]
+  inviteLink: string
+  onInvite: (email: string) => Promise<string | null>
+}) {
+  const [email, setEmail] = useState('')
+  const [copied, setCopied] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [inviteError, setInviteError] = useState('')
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setBusy(true); setInviteError('')
+    try {
+      const error = await onInvite(email)
+      if (error) setInviteError(error)
+      else setEmail('')
+    } catch (reason) {
+      setInviteError(reason instanceof Error ? reason.message : String(reason))
+    }
+    finally { setBusy(false) }
+  }
+  const copyLink = async () => {
+    try { await navigator.clipboard.writeText(inviteLink); setCopied(true); setTimeout(() => setCopied(false), 1800) }
+    catch { window.open(`https://wa.me/?text=${encodeURIComponent(inviteLink)}`, '_blank', 'noopener,noreferrer') }
+  }
+  return <div className="subpage"><div className="subpage-heading"><div><div className="eyebrow">GEMEINSAM ÜBERSICHT BEHALTEN</div><h1>Freunde</h1><p>Verknüpfe dich mit den Menschen, mit denen du Ausgaben teilst.</p></div></div><div className="friends-layout"><div className="content-card invite-card"><div className="friends-illustration"><Users size={25} /></div><h2>Freund einladen</h2><p>Teile einen persönlichen Einladungslink. Er läuft nach 7 Tagen ab und kann nur mit der eingeladenen E-Mail-Adresse angenommen werden.</p><form className="invite-form" onSubmit={submit}><label className="form-label">E-Mail-Adresse<input type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="freund@beispiel.ch" required /></label><button className="button button-primary" disabled={busy}>{busy ? 'Wird erstellt …' : <><Plus size={16} /> Einladung erstellen</>}</button></form>{inviteError && <p className="form-error" role="alert">{inviteError}</p>}{inviteLink && <div className="invite-link-box"><strong>Einladungslink</strong><input readOnly value={inviteLink} /><button className="button button-secondary" onClick={copyLink}>{copied ? 'Kopiert!' : 'Link kopieren'}</button><a className="button button-secondary whatsapp-link" href={`https://wa.me/?text=${encodeURIComponent(inviteLink)}`} target="_blank" rel="noreferrer">Über WhatsApp teilen</a></div>}<div className="feature-notice"><ShieldCheck size={17} /><span>Einladungen sind sicher gehasht gespeichert, nur die eingeladene E-Mail kann sie annehmen.</span></div></div>
+    <div className="content-card friends-list-card"><div className="section-heading"><div><h2>Deine Freunde</h2><p>{friendIds.length} verknüpft</p></div></div>{friendIds.length ? friendIds.map((id) => <div key={id} className="friend-row"><span className="profile-avatar">{(friendNames[id] ?? '?').slice(0, 1).toUpperCase()}</span><div><strong>{friendNames[id] || 'DebtTracker-Nutzer'}</strong><small>Gemeinsame Schulden möglich</small></div><Check size={16} /></div>) : <div className="friends-list-empty">Noch keine Freunde verknüpft.</div>}<div className="section-heading invite-list-heading"><div><h2>Offene Einladungen</h2><p>Deine ausstehenden Anfragen</p></div></div>{invitations.filter((invite) => invite.status === 'pending').length ? invitations.filter((invite) => invite.status === 'pending').map((invite) => <div key={invite.id} className="invite-row"><div><strong>{invite.invitee_email}</strong><small>Läuft ab am {new Intl.DateTimeFormat('de-CH').format(new Date(invite.expires_at))}</small></div><StatusPill status="pending" /></div>) : <div className="friends-list-empty">Keine offenen Einladungen.</div>}</div></div></div>
+}
+
+function ReceiptsPage({ friends, externalContacts, scanRequest, onScanRequestHandled, onSave, onGoFriends }: {
+  friends: { id: string; name: string }[]
+  externalContacts: ExternalContact[]
+  scanRequest: number
+  onScanRequestHandled: () => void
+  onSave: (request: ReceiptSaveRequest) => Promise<string | null>
+  onGoFriends: () => void
+}) {
+  const [text, setText] = useState('')
+  const [items, setItems] = useState<ReceiptItem[]>([])
+  const [file, setFile] = useState<File | null>(null)
+  const [modalOpen, setModalOpen] = useState(false)
+  const [recipientType, setRecipientType] = useState<'friend' | 'external'>('friend')
+  const [friendId, setFriendId] = useState('')
+  const [externalContactId, setExternalContactId] = useState('')
+  const [externalContactName, setExternalContactName] = useState('')
+  const [externalContactDescription, setExternalContactDescription] = useState('')
+  const [direction, setDirection] = useState<'owe' | 'owed'>('owed')
+  const [globalShareInput, setGlobalShareInput] = useState('50')
+  const [shareDrafts, setShareDrafts] = useState<Record<string, string>>({})
+  const [merchantName, setMerchantName] = useState('')
+  const [purchasedOn, setPurchasedOn] = useState('')
+  const [totalInput, setTotalInput] = useState('')
+  const [editingItems, setEditingItems] = useState<Set<string>>(new Set())
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const fileRef = useRef<HTMLInputElement>(null)
+  const savingRef = useRef(false)
+
+  useEffect(() => {
+    if (scanRequest > 0) {
+      fileRef.current?.click()
+      onScanRequestHandled()
+    }
+  }, [onScanRequestHandled, scanRequest])
+
+  const scan = async (file?: File) => {
+    if (!file) return
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size > 10 * 1024 * 1024) {
+      setError('Bitte wähle ein JPEG-, PNG- oder WebP-Bild unter 10 MB.')
+      return
+    }
+    setBusy(true); setError(''); setFile(file); setItems([]); setText(''); setModalOpen(false)
+    try {
+      const worker = await createWorker('deu+eng')
+      try {
+        const result = await worker.recognize(file)
+        const analysis = analyzeReceipt(result.data.text)
+        setText(result.data.text)
+        setItems(analysis.items)
+        setMerchantName(analysis.merchantName)
+        setPurchasedOn(analysis.purchasedOn || new Date().toISOString().slice(0, 10))
+        setTotalInput(analysis.totalCents === null ? '' : formatSignedCents(analysis.totalCents))
+        setEditingItems(new Set(analysis.items.filter((item) => item.kind === 'review').map((item) => item.id)))
+        setModalOpen(true)
+      } finally { await worker.terminate() }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Der Beleg konnte nicht gelesen werden.')
+    } finally { setBusy(false) }
+  }
+  const globalBasisPoints = parseShareBasisPoints(globalShareInput)
+  const effectiveBasisPoints = (item: ReceiptItem) => {
+    const draft = shareDrafts[item.id]
+    return draft !== undefined ? (draft.trim() ? parseShareBasisPoints(draft) : globalBasisPoints) : item.shareBasisPoints ?? globalBasisPoints
+  }
+  const selectedProductCents = items.filter((item) => item.selected)
+    .reduce((sum, item) => sum + (item.amountCents ?? 0), 0)
+  const shareCents = items.filter((item) => item.selected)
+    .reduce((sum, item) => sum + (item.amountCents === null || effectiveBasisPoints(item) === null
+      ? 0
+      : calculateShareCents(item.amountCents, effectiveBasisPoints(item)!)), 0)
+  const updateItem = (itemId: string, update: Partial<ReceiptItem>) => {
+    setItems((current) => current.map((item) => item.id === itemId ? { ...item, ...update } : item))
+  }
+  const addManualItem = () => {
+    const id = crypto.randomUUID()
+    setItems((current) => [...current, {
+      id, description: '', quantity: '1', unitPriceCents: null, amountCents: null,
+      selected: true, shareBasisPoints: null, kind: 'review',
+    }])
+    setEditingItems((current) => new Set(current).add(id))
+  }
+  const submitItems = async () => {
+    if (savingRef.current) return
+    savingRef.current = true
+    setBusy(true); setError('')
+    try {
+      const parsedTotal = parseSignedCents(totalInput)
+      const selectedItems = items.filter((item) => item.selected)
+      if (selectedItems.some((item) => {
+        const basisPoints = effectiveBasisPoints(item)
+        return basisPoints === null || basisPoints < 0 || basisPoints > 10000
+      })) {
+        setError('Bitte prüfe den globalen und die individuellen Prozentanteile (0 bis 100 %).')
+        return
+      }
+      const failure = await onSave({
+        recipientType,
+        friendId,
+        externalContactId,
+        externalContactName,
+        externalContactDescription,
+        direction,
+        globalShareBasisPoints: globalBasisPoints ?? -1,
+        merchantName,
+        purchasedOn,
+        totalCents: parsedTotal !== null && parsedTotal >= 0 ? parsedTotal : null,
+        extractedText: text,
+        file: file!,
+        items,
+      })
+      if (failure) setError(failure)
+      else { setModalOpen(false); setItems([]); setText(''); setFile(null); setError('') }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Die Belege konnten nicht gespeichert werden.')
+    } finally { savingRef.current = false; setBusy(false) }
+  }
+  return <div className="subpage"><div className="subpage-heading"><div><div className="eyebrow">LOKALE TEXTERKENNUNG</div><h1>Kassenbelege</h1><p>Erkenne Artikel direkt auf deinem Gerät – ohne kostenpflichtige KI-API.</p></div></div>
+    <div className="receipts-grid"><div className="content-card scan-card"><div className="scan-icon"><FileImage size={22} /></div><h2>Beleg scannen</h2><p>Fotografiere einen Beleg oder wähle ein Bild aus. Die Texterkennung läuft lokal im Browser.</p><input ref={fileRef} className="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={(event) => { const selectedFile = event.currentTarget.files?.[0]; event.currentTarget.value = ''; void scan(selectedFile) }} /><div className="scan-actions"><button className="button button-primary" onClick={() => fileRef.current?.click()} disabled={busy}>{busy ? 'Wird erkannt …' : <><Camera size={16} /> Foto aufnehmen / Bild wählen</>}</button></div><div className="privacy-note"><ShieldCheck size={16} /> Das Bild wird nicht an einen OCR-Dienst hochgeladen.</div>{busy && <p className="ocr-progress">Der Beleg wird lokal analysiert …</p>}{error && <p className="form-error" role="alert">{error}</p>}</div>
+      <div className="content-card receipt-result"><div className="section-heading"><div><h2>Erkannter Text</h2><p>Der OCR-Text bleibt auf diesem Gerät und kann überprüft werden.</p></div></div><textarea value={text} onChange={(event) => setText(event.target.value)} placeholder="Nach dem Scannen erscheint der erkannte Text hier …" /><div className="receipt-footer"><span>{text ? `${text.trim().split(/\s+/).length} Wörter erkannt` : 'Noch kein Beleg gescannt'}</span><button className="button button-secondary" disabled={!text.trim() || busy} onClick={() => { const result = analyzeReceipt(text); setItems(result.items); setMerchantName(result.merchantName); setPurchasedOn(result.purchasedOn || new Date().toISOString().slice(0, 10)); setTotalInput(result.totalCents === null ? '' : formatSignedCents(result.totalCents)); setModalOpen(true) }}>Artikel erneut erkennen</button></div></div></div>
+    {modalOpen && <div className="modal-backdrop receipt-modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setModalOpen(false) }}>
+      <section className="modal-card receipt-modal" role="dialog" aria-modal="true" aria-labelledby="receipt-modal-title">
+        <div className="modal-heading"><div><div className="eyebrow">BELEG AUFTEILEN</div><h2 id="receipt-modal-title">Kassenzettel aufteilen</h2><p>{file?.name ?? 'Beleg'} · OCR wird nur lokal verarbeitet</p></div><button type="button" className="icon-button" onClick={() => setModalOpen(false)} aria-label="Schliessen" disabled={busy}><X size={18} /></button></div>
+        <div className="direction-toggle"><button type="button" className={direction === 'owe' ? 'selected' : ''} onClick={() => setDirection('owe')}><ArrowUpRight size={15} /> Ich schulde jemandem</button><button type="button" className={direction === 'owed' ? 'selected' : ''} onClick={() => setDirection('owed')}><ArrowDownLeft size={15} /> Jemand schuldet mir</button></div>
+        <div className="receipt-recipient">
+          <div className="receipt-recipient-tabs"><button type="button" className={recipientType === 'friend' ? 'selected' : ''} onClick={() => setRecipientType('friend')}>DebtTracker-Freund</button><button type="button" className={recipientType === 'external' ? 'selected' : ''} onClick={() => setRecipientType('external')}>Externe Person / Organisation</button></div>
+          {recipientType === 'friend' ? friends.length
+            ? <label className="form-label">Person<select className="friend-select" value={friendId} onChange={(event) => setFriendId(event.target.value)}><option value="">Freund auswählen</option>{friends.map((friend) => <option key={friend.id} value={friend.id}>{friend.name}</option>)}</select></label>
+            : <div className="feature-notice"><Users size={16} /><span>Du hast noch keine Freunde verknüpft. <button type="button" className="text-button" onClick={onGoFriends}>Freund hinzufügen →</button></span></div>
+            : <><label className="form-label">Gespeicherter Kontakt<select className="friend-select" value={externalContactId || 'new'} onChange={(event) => { const value = event.target.value; setExternalContactId(value === 'new' ? '' : value); const contact = externalContacts.find((entry) => entry.id === value); if (contact) { setExternalContactName(contact.name); setExternalContactDescription(contact.description) } else { setExternalContactName(''); setExternalContactDescription('') } }}><option value="new">Neue externe Person oder Organisation</option>{externalContacts.map((contact) => <option key={contact.id} value={contact.id}>{contact.name}</option>)}</select></label>{!externalContactId && <div className="receipt-external-fields"><label className="form-label">Name<input maxLength={120} value={externalContactName} onChange={(event) => setExternalContactName(event.target.value)} placeholder="z. B. Mama, Steueramt, Bank" /></label><label className="form-label">Beschreibung (optional)<input maxLength={240} value={externalContactDescription} onChange={(event) => setExternalContactDescription(event.target.value)} placeholder="Zusätzliche Notiz" /></label></div>}</>}
+        </div>
+        <div className="receipt-meta-fields"><label className="form-label">Geschäft / Belegname<input maxLength={120} value={merchantName} onChange={(event) => setMerchantName(event.target.value)} placeholder="Nicht sicher erkannt" /></label><label className="form-label">Belegdatum<input type="date" value={purchasedOn} onChange={(event) => setPurchasedOn(event.target.value)} required /></label></div>
+        <div className="receipt-products-heading"><div><h3>Erkannte Produkte</h3><p>Prüfe alle Positionen; unsichere Erkennungen sind nicht vorausgewählt.</p></div><button type="button" className="button button-secondary" onClick={addManualItem}><Plus size={14} /> Produkt hinzufügen</button></div>
+        <div className="receipt-products">{items.map((item) => {
+          const isEditing = editingItems.has(item.id)
+          const percent = effectiveBasisPoints(item)
+          const amount = item.amountCents === null ? 0 : item.amountCents
+          const itemShare = item.selected && percent !== null ? calculateShareCents(amount, percent) : 0
+          return <article className={`receipt-product ${item.kind === 'review' ? 'needs-review' : ''}`} key={item.id}>
+            <input type="checkbox" checked={item.selected} aria-label={`${item.description || 'Produkt'} auswählen`} onChange={(event) => updateItem(item.id, { selected: event.target.checked })} />
+            <div className="receipt-product-main">{isEditing
+              ? <div className="receipt-product-editor"><input aria-label="Produktname" value={item.description} onChange={(event) => updateItem(item.id, { description: event.target.value })} placeholder="Produktname" /><div><label>Menge<input inputMode="decimal" value={item.quantity} onChange={(event) => updateItem(item.id, { quantity: event.target.value })} /></label><label>Einzelpreis CHF<input type="number" step="0.01" min="0" value={item.unitPriceCents === null ? '' : centsToDecimal(item.unitPriceCents)} onChange={(event) => updateItem(item.id, { unitPriceCents: parseCents(event.target.value) })} /></label><label>Gesamt CHF<input type="number" step="0.01" value={item.amountCents === null ? '' : formatSignedCents(item.amountCents)} onChange={(event) => updateItem(item.id, { amountCents: parseSignedCents(event.target.value) })} /></label><label>Einzelanteil %<input inputMode="decimal" value={shareDrafts[item.id] ?? (item.shareBasisPoints === null ? '' : formatSharePercent(item.shareBasisPoints))} onChange={(event) => { const value = event.target.value; setShareDrafts((current) => ({ ...current, [item.id]: value })); updateItem(item.id, { shareBasisPoints: value.trim() ? parseShareBasisPoints(value) : null }) }} placeholder={globalBasisPoints === null ? 'Global' : formatSharePercent(globalBasisPoints)} /></label></div></div>
+              : <><strong>{item.description || 'Unbenanntes Produkt'}</strong><small>{item.quantity} × {item.unitPriceCents === null ? 'Preis prüfen' : money(item.unitPriceCents / 100)}{item.kind === 'discount' ? ' · Rabatt' : item.kind === 'review' ? ' · Bitte prüfen' : ''}</small></>}
+            </div>
+            <div className="receipt-product-value"><strong>{item.amountCents === null ? '—' : money(item.amountCents / 100)}</strong>{item.selected && <small>Anteil {money(itemShare / 100)}</small>}</div>
+            <button type="button" className="icon-button receipt-item-action" aria-label={isEditing ? 'Bearbeitung abschliessen' : 'Produkt bearbeiten'} onClick={() => setEditingItems((current) => { const next = new Set(current); if (next.has(item.id)) next.delete(item.id); else next.add(item.id); return next })}><Pencil size={15} /></button>
+            <button type="button" className="icon-button receipt-item-action" aria-label="Produkt entfernen" onClick={() => { setItems((current) => current.filter((entry) => entry.id !== item.id)); setEditingItems((current) => { const next = new Set(current); next.delete(item.id); return next }) }}><X size={15} /></button>
+          </article>
+        })}</div>
+        <section className="receipt-allocation"><div><div><h3>Aufteilung</h3><p>Der Anteil der ausgewählten Person</p></div><label className="receipt-percent-input"><input inputMode="decimal" aria-label="Globaler Anteil in Prozent" value={globalShareInput} onChange={(event) => setGlobalShareInput(event.target.value)} /><span>%</span></label></div><div className="receipt-percent-presets">{[25, 50, 75, 100].map((value) => <button type="button" key={value} className={globalShareInput === String(value) ? 'selected' : ''} onClick={() => setGlobalShareInput(String(value))}>{value}%</button>)}</div></section>
+        <div className="receipt-meta-fields receipt-totals-input"><label className="form-label">Kassenzettel gesamt (CHF)<input inputMode="decimal" value={totalInput} onChange={(event) => setTotalInput(event.target.value)} placeholder="Nicht erkannt" /></label><label className="form-label">Ausgewählte Produkte (CHF)<output>{money(selectedProductCents / 100)}</output></label></div>
+        <div className="receipt-live-summary"><span>Kassenzettel gesamt <strong>{parseSignedCents(totalInput) === null ? 'Nicht erkannt' : money((parseSignedCents(totalInput) ?? 0) / 100)}</strong></span><span>Ausgewählte Produkte <strong>{money(selectedProductCents / 100)}</strong></span><span>Berechneter Anteil <strong>{money(shareCents / 100)}</strong></span></div>
+        {error && <p className="form-error" role="alert">{error}</p>}
+        <div className="receipt-submit"><button className="button button-primary" disabled={busy || shareCents <= 0 || !items.some((item) => item.selected) || (recipientType === 'friend' ? !friendId : !externalContactId && !externalContactName.trim())} onClick={() => void submitItems()}>{busy ? 'Wird gespeichert …' : 'Schuld erstellen'}</button></div>
+      </section>
+    </div>}
+  </div>
+}
+
+function SettingsPage({ email, profileName, onSaveName, dark, setDark, onExport, onSignOut }: { email: string; profileName: string; onSaveName: (name: string) => Promise<string | null>; dark: boolean; setDark: (value: boolean) => void; onExport: () => void; onSignOut: () => void }) {
+  const [name, setName] = useState(profileName)
+  const [profileMessage, setProfileMessage] = useState('')
+  const [savingName, setSavingName] = useState(false)
+  const saveName = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setSavingName(true); setProfileMessage('')
+    const error = await onSaveName(name)
+    setSavingName(false)
+    setProfileMessage(error ? `Profil konnte nicht gespeichert werden: ${error}` : 'Profil gespeichert.')
+  }
+  return <div className="subpage"><div className="subpage-heading"><div><div className="eyebrow">DEIN KONTO</div><h1>Einstellungen</h1><p>Verwalte deine persönlichen Präferenzen.</p></div></div><div className="content-card install-hint"><Download size={18} /><div><strong>DebtTracker zum Home-Bildschirm hinzufügen</strong><small>iPhone: In Safari auf „Teilen“ → „Zum Home-Bildschirm“. Android: Browser-Menü → „Installieren“.</small></div></div><div className="settings-grid"><div className="content-card settings-card"><h2>Profil</h2><p>Dein Konto und deine persönlichen Daten.</p><div className="setting-row"><span className="profile-avatar large-avatar">{(profileName || email).slice(0, 1).toUpperCase()}</span><div><strong>{email}</strong><small>Mit Supabase Auth angemeldet</small></div></div><form className="profile-edit" onSubmit={saveName}><label className="form-label">Anzeigename<input value={name} onChange={(event) => setName(event.target.value)} maxLength={80} required placeholder="Dein Name" /></label><button className="button button-secondary" disabled={savingName}>{savingName ? 'Speichern …' : 'Profil speichern'}</button>{profileMessage && <small className={profileMessage.startsWith('Profil konnte') ? 'form-error' : 'save-success'}>{profileMessage}</small>}</form><div className="settings-divider" /><div className="setting-row"><div><strong>Währung</strong><small>Alle Beträge werden in Schweizer Franken angezeigt.</small></div><span className="currency-badge">CHF · Fr.</span></div></div>
+    <div className="content-card settings-card"><h2>Darstellung</h2><p>Stelle DebtTracker so ein, wie es für dich passt.</p><button className="setting-row setting-button" onClick={() => setDark(!dark)}><div><strong>{dark ? 'Dark Mode' : 'Light Mode'}</strong><small>Darstellung für alle App-Bereiche ändern.</small></div><span className={`switch ${dark ? 'switch-on' : ''}`} /></button><div className="settings-divider" /><button className="setting-row setting-button" onClick={onExport}><div><strong>Daten exportieren</strong><small>Lade deine sichtbaren Transaktionen als JSON herunter.</small></div><FileText size={18} /></button><div className="settings-divider" /><button className="setting-row setting-button signout-row" onClick={onSignOut}><div><strong>Abmelden</strong><small>Beende deine aktuelle Sitzung.</small></div><LogOut size={18} /></button></div></div></div>
+}
+
+export default App
