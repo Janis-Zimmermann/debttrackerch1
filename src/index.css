@@ -432,3 +432,63 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 @media(prefers-reduced-motion:reduce){
   .receipt-modal,.receipt-item-edit{animation:none}
 }
+
+.receipt-modal{gap:0}
+.receipt-modal-header{height:48px;min-height:48px;flex:0 0 48px;display:flex;align-items:center;justify-content:space-between;padding:0 20px;border-bottom:1px solid var(--line)}
+.receipt-modal-title h2{margin:0;color:var(--text);font-size:18px;letter-spacing:-.4px}
+.receipt-controls{flex:0 0 auto;display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1fr);align-items:center;gap:8px;padding:5px 20px}
+.receipt-direction{grid-column:auto;height:40px;min-width:0;margin:0;padding:1px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.receipt-direction button{height:36px;min-height:36px;min-width:0;padding:0 4px;font-size:11px;line-height:1.05;overflow-wrap:anywhere}
+.receipt-person-picker{grid-column:auto;min-width:0}
+.receipt-modal .receipt-person-select{width:100%;height:40px;margin:0;padding:0 9px;font-size:16px}
+.receipt-controls .receipt-external-name{grid-column:1/-1;margin:0;font-size:11px}
+.receipt-controls .receipt-external-name>input{height:36px;margin-top:3px;padding:0 9px;font-size:16px}
+.receipt-products-heading{position:relative;height:38px;min-height:38px;flex:0 0 38px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 20px}
+.receipt-products-heading h3{margin:0;color:var(--text);font-size:13px}
+.receipt-products-heading h3 span{color:var(--muted);font-size:12px;font-weight:500}
+.receipt-products-actions{display:flex;align-items:center;gap:5px}
+.receipt-add-button,.receipt-meta-details summary{width:34px;height:34px;min-height:34px;display:grid;place-items:center;border:1px solid var(--line);border-radius:9px;background:var(--surface-soft);color:var(--text-2);cursor:pointer}
+.receipt-meta-details{position:relative;grid-column:auto;margin:0;padding:0;font-size:12px}
+.receipt-meta-details summary{list-style:none}
+.receipt-meta-details summary::-webkit-details-marker{display:none}
+.receipt-meta-details[open] summary svg{transform:rotate(180deg)}
+.receipt-meta-details>div{position:absolute;top:calc(100% + 6px);right:0;z-index:25;width:min(340px,calc(100vw - 24px));display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 10px;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--surface);box-shadow:0 12px 35px rgba(0,0,0,.2)}
+.receipt-meta-details .form-label{margin-bottom:8px;color:var(--text);font-size:11px}
+.receipt-meta-details .form-label>input{height:38px;margin-top:4px;font-size:16px}
+.receipt-meta-details .receipt-contact-note{margin:0 0 8px;font-size:11px}
+.receipt-products{flex:1 1 0;min-height:0;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain}
+.receipt-sticky-footer{flex:0 0 auto;padding:8px 20px 10px}
+.receipt-percent-presets{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) auto;gap:6px;margin:0 0 6px}
+.receipt-percent-presets button{height:36px;min-height:36px;padding:0 5px;font-size:12px}
+.receipt-percent-presets .receipt-manual-toggle{min-width:62px;padding:0 8px;font-size:11px}
+.receipt-percent-input{width:88px;height:32px;margin:0 0 6px auto;padding:0 7px;font-size:12px}
+.receipt-percent-input input{width:55px;height:30px;font-size:16px}
+.receipt-share-summary{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:0 0 6px;font-size:10px}
+.receipt-share-summary span{display:flex;align-items:center;justify-content:space-between;gap:5px}
+.receipt-share-summary strong{font-size:14px}
+.receipt-create-debt{min-height:46px}
+
+@media(max-width:600px){
+  .receipt-modal-backdrop{display:block;height:100vh;height:100dvh;padding:0;overflow:hidden}
+  .receipt-modal{width:100%;height:100vh;height:100dvh;max-height:none;min-height:0;gap:0;overflow:hidden;border:0;border-radius:0;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom);animation:none}
+  .receipt-modal-header{height:44px;min-height:44px;flex-basis:44px;padding:0 12px}
+  .receipt-modal-title h2{font-size:17px}
+  .receipt-controls{gap:7px;padding:4px 12px}
+  .receipt-direction{height:40px}
+  .receipt-direction button{height:36px;min-height:36px;padding:0 3px;font-size:10px}
+  .receipt-modal .receipt-person-select{height:40px;padding:0 7px;font-size:16px}
+  .receipt-products-heading{height:36px;min-height:36px;flex-basis:36px;padding:1px 12px}
+  .receipt-products{padding:0 12px 8px;scrollbar-gutter:auto}
+  .receipt-product{min-height:50px;padding:4px 8px;gap:8px}
+  .receipt-product-edit{min-height:42px;gap:10px}
+  .receipt-product-name{font-size:14px}
+  .receipt-product-price{font-size:13px}
+  .receipt-sticky-footer{padding:7px 12px 8px}
+  .receipt-percent-presets{gap:5px;margin-bottom:5px}
+  .receipt-percent-presets button{height:35px;min-height:35px;font-size:11px}
+  .receipt-percent-presets .receipt-manual-toggle{min-width:57px;padding:0 5px;font-size:10px}
+  .receipt-share-summary{padding-bottom:5px;font-size:10px}
+  .receipt-share-summary strong{font-size:13px}
+  .receipt-create-debt{min-height:44px}
+  .receipt-meta-details>div{grid-template-columns:1fr}
+}

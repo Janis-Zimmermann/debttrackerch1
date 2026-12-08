@@ -802,6 +802,7 @@ function ReceiptsPage({ friends, externalContacts, scanRequest, onScanRequestHan
   const [externalContactDescription, setExternalContactDescription] = useState('')
   const [direction, setDirection] = useState<'owe' | 'owed'>('owed')
   const [globalShareInput, setGlobalShareInput] = useState('50')
+  const [manualShareOpen, setManualShareOpen] = useState(false)
   const [merchantName, setMerchantName] = useState('')
   const [purchasedOn, setPurchasedOn] = useState('')
   const [totalInput, setTotalInput] = useState('')
@@ -1013,6 +1014,10 @@ function ReceiptsPage({ friends, externalContacts, scanRequest, onScanRequestHan
       setExternalContactDescription('')
       return
     }
+    if (value === 'friend:add') {
+      onGoFriends()
+      return
+    }
     if (value.startsWith('friend:')) {
       setRecipientType('friend')
       setFriendId(value.slice('friend:'.length))
@@ -1068,51 +1073,52 @@ function ReceiptsPage({ friends, externalContacts, scanRequest, onScanRequestHan
         <header className="receipt-modal-header">
           <div className="receipt-modal-title">
             <h2 id="receipt-modal-title">Kassenzettel</h2>
-            <p>{file?.name ?? 'Beleg'} · OCR bleibt auf diesem Gerät</p>
           </div>
           <button type="button" className="icon-button" onClick={() => setModalOpen(false)} aria-label="Schliessen" disabled={busy}><X size={18} /></button>
+        </header>
+        <div className="receipt-controls">
           <div className="direction-toggle receipt-direction">
             <button type="button" className={direction === 'owe' ? 'selected' : ''} onClick={() => setDirection('owe')}>Ich schulde</button>
             <button type="button" className={direction === 'owed' ? 'selected' : ''} onClick={() => setDirection('owed')}>Mir wird geschuldet</button>
           </div>
-          <label className="form-label receipt-person-picker">Person auswählen
-            <select className="friend-select" value={selectedPerson} onChange={(event) => selectPerson(event.target.value)}>
+          <div className="receipt-person-picker">
+            <select className="friend-select receipt-person-select" aria-label="Person auswählen" value={selectedPerson} onChange={(event) => selectPerson(event.target.value)}>
               <option value="">Person auswählen</option>
               {friends.length > 0 && <optgroup label="DebtTracker-Freunde">{friends.map((friend) =>
                 <option key={friend.id} value={`friend:${friend.id}`}>{friend.name}</option>)}</optgroup>}
               {externalContacts.length > 0 && <optgroup label="Externe Kontakte">{externalContacts.map((contact) =>
                 <option key={contact.id} value={`contact:${contact.id}`}>{contact.name}</option>)}</optgroup>}
               <option value="external:new">Andere Person …</option>
+              {friends.length === 0 && <option value="friend:add">Freund hinzufügen …</option>}
             </select>
-          </label>
+          </div>
           {recipientType === 'external' && !externalContactId && <label className="form-label receipt-external-name">Name
             <input maxLength={120} value={externalContactName} onChange={(event) => setExternalContactName(event.target.value)} placeholder="Name der Person oder Organisation" />
           </label>}
-          {recipientType === 'friend' && friends.length === 0 && <div className="receipt-no-friends">
-            Keine Freunde verknüpft. <button type="button" className="text-button" onClick={onGoFriends}>Freund hinzufügen</button>
-          </div>}
-          <details className="receipt-meta-details">
-            <summary>Belegdetails</summary>
-            <div>
-              <label className="form-label">Geschäft / Belegname
-                <input maxLength={120} value={merchantName} onChange={(event) => setMerchantName(event.target.value)} placeholder="Optional" />
-              </label>
-              <label className="form-label">Belegdatum
-                <input type="date" value={purchasedOn} onChange={(event) => setPurchasedOn(event.target.value)} />
-              </label>
-              <label className="form-label">Belegsumme (CHF)
-                <input inputMode="decimal" value={totalInput} onChange={(event) => setTotalInput(event.target.value)} placeholder="Nicht erkannt" />
-              </label>
-              {recipientType === 'external' && externalContactId && <p className="receipt-contact-note">{externalContactDescription}</p>}
-              {recipientType === 'external' && !externalContactId && <label className="form-label">Notiz (optional)
-                <input maxLength={240} value={externalContactDescription} onChange={(event) => setExternalContactDescription(event.target.value)} placeholder="Zusätzliche Notiz" />
-              </label>}
-            </div>
-          </details>
-        </header>
+        </div>
         <div className="receipt-products-heading">
-          <div><h3>Produkte <span>{items.length}</span></h3><p>{selectedItems.length} ausgewählt</p></div>
-          <button type="button" className="button button-secondary" onClick={addManualItem}><Plus size={15} /> Hinzufügen</button>
+          <h3>Produkte <span>{items.length}</span></h3>
+          <div className="receipt-products-actions">
+            <details className="receipt-meta-details">
+              <summary aria-label="Belegdetails öffnen" title="Belegdetails"><ChevronDown size={16} /></summary>
+              <div>
+                <label className="form-label">Geschäft / Belegname
+                  <input maxLength={120} value={merchantName} onChange={(event) => setMerchantName(event.target.value)} placeholder="Optional" />
+                </label>
+                <label className="form-label">Belegdatum
+                  <input type="date" value={purchasedOn} onChange={(event) => setPurchasedOn(event.target.value)} />
+                </label>
+                <label className="form-label">Belegsumme (CHF)
+                  <input inputMode="decimal" value={totalInput} onChange={(event) => setTotalInput(event.target.value)} placeholder="Nicht erkannt" />
+                </label>
+                {recipientType === 'external' && externalContactId && <p className="receipt-contact-note">{externalContactDescription}</p>}
+                {recipientType === 'external' && !externalContactId && <label className="form-label">Notiz (optional)
+                  <input maxLength={240} value={externalContactDescription} onChange={(event) => setExternalContactDescription(event.target.value)} placeholder="Zusätzliche Notiz" />
+                </label>}
+              </div>
+            </details>
+            <button type="button" className="icon-button receipt-add-button" onClick={addManualItem} aria-label="Produkt hinzufügen" title="Produkt hinzufügen"><Plus size={16} /></button>
+          </div>
         </div>
         <div className="receipt-products">
           {items.length > 0 ? items.map((item) => (
@@ -1130,15 +1136,17 @@ function ReceiptsPage({ friends, externalContacts, scanRequest, onScanRequestHan
           </div>}
         </div>
         <footer className="receipt-sticky-footer">
-          <div className="receipt-share-heading">
-            <h3>Wie viel wird übernommen?</h3>
-            <label className="receipt-percent-input"><input inputMode="decimal" aria-label="Anteil in Prozent" value={globalShareInput} onChange={(event) => setGlobalShareInput(event.target.value)} /><span>%</span></label>
+          <div className="receipt-percent-presets" aria-label="Anteil auswählen">{[25, 50, 75, 100].map((value) =>
+            <button type="button" key={value} className={!manualShareOpen && globalShareInput === String(value) ? 'selected' : ''} onClick={() => {
+              setGlobalShareInput(String(value))
+              setManualShareOpen(false)
+            }}>{value}%</button>)}
+            <button type="button" className={manualShareOpen ? 'selected receipt-manual-toggle' : 'receipt-manual-toggle'} aria-expanded={manualShareOpen} onClick={() => setManualShareOpen((open) => !open)}>Manuell</button>
           </div>
-          <div className="receipt-percent-presets">{[25, 50, 75, 100].map((value) =>
-            <button type="button" key={value} className={globalShareInput === String(value) ? 'selected' : ''} onClick={() => setGlobalShareInput(String(value))}>{value}%</button>)}</div>
+          {manualShareOpen && <label className="receipt-percent-input"><input inputMode="decimal" aria-label="Anteil in Prozent" value={globalShareInput} onChange={(event) => setGlobalShareInput(event.target.value)} /><span>%</span></label>}
           <div className="receipt-share-summary">
-            <span>Ausgewählte Positionen <strong>{money(selectedProductCents / 100)}</strong></span>
-            <span>Dein Anteil <strong>{money(shareCents / 100)}</strong></span>
+            <span>Gesamt <strong>{money(selectedProductCents / 100)}</strong></span>
+            <span>Anteil <strong>{money(shareCents / 100)}</strong></span>
           </div>
           {error && <p className="form-error" role="alert">{error}</p>}
           <button className="button button-primary receipt-create-debt" disabled={
