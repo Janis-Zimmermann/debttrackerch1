@@ -340,3 +340,95 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
   .balance-card,.transaction-row,.plan-card,.balance-card>strong{animation:none}
   .balance-card,.button,.nav-item,.camera-fab,.progress-track span,.mobile-nav-item{transition:none}
 }
+
+.receipt-ocr-details{margin-top:16px;color:var(--text-2);font-size:12px}
+.receipt-ocr-details summary,.receipt-meta-details summary{cursor:pointer;min-height:38px;display:flex;align-items:center;font-weight:650;color:var(--green-deep)}
+.receipt-ocr-details textarea{display:block;width:100%;min-height:160px;margin:8px 0 10px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--surface-soft);color:var(--text);font-size:16px;line-height:1.55;resize:vertical}
+.receipt-modal-backdrop{z-index:20;padding:16px;overscroll-behavior:contain}
+.receipt-modal{width:min(760px,100%);height:min(880px,calc(100dvh - 32px));min-height:0;display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--line);border-radius:20px;background:var(--surface);color:var(--text);box-shadow:0 28px 100px rgba(0,0,0,.42);animation:modal-in .18s ease}
+.receipt-modal-header{flex:0 0 auto;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 14px;padding:20px 24px 12px;border-bottom:1px solid var(--line)}
+.receipt-modal-title{min-width:0}
+.receipt-modal-title h2{margin:0;color:var(--text);font-size:21px;letter-spacing:-.6px}
+.receipt-modal-title p{margin:5px 0 0;overflow:hidden;color:var(--text-2);font-size:12px;text-overflow:ellipsis;white-space:nowrap}
+.receipt-modal-header>.icon-button{grid-column:2;grid-row:1}
+.receipt-direction,.receipt-person-picker,.receipt-external-name,.receipt-no-friends,.receipt-meta-details{grid-column:1/-1}
+.receipt-direction{margin:2px 0 0}
+.receipt-direction button{min-height:44px;font-size:13px}
+.receipt-person-picker,.receipt-external-name{margin:0;color:var(--text);font-size:13px}
+.receipt-modal .friend-select,.receipt-modal .form-label>input{height:46px;margin-top:6px;padding:0 12px;border-color:var(--line);background:var(--surface-soft);color:var(--text);font-size:16px}
+.receipt-no-friends{font-size:12px;color:var(--text-2)}
+.receipt-meta-details{padding-top:2px;color:var(--text-2);font-size:12px}
+.receipt-meta-details>div{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 12px;padding-top:5px}
+.receipt-meta-details .form-label{margin-bottom:8px}
+.receipt-contact-note{margin:0 0 10px;font-size:12px}
+.receipt-products-heading{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 24px 8px}
+.receipt-products-heading h3{margin:0;color:var(--text);font-size:15px}
+.receipt-products-heading h3 span{color:var(--muted);font-size:13px;font-weight:500}
+.receipt-products-heading p{margin:4px 0 0;color:var(--text-2);font-size:11px}
+.receipt-products-heading .button{min-height:40px;white-space:nowrap}
+.receipt-products{flex:1 1 auto;min-height:0;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding:0 24px 16px;display:flex;flex-direction:column;gap:7px}
+.receipt-product{flex:0 0 auto;min-width:0;display:grid;grid-template-columns:24px minmax(0,1fr);align-items:center;gap:12px;min-height:62px;padding:6px 12px;border:1px solid var(--line);border-radius:12px;background:var(--surface-soft);transition:border-color .15s,background .15s}
+.receipt-product.needs-review{border-color:rgba(190,143,75,.38);background:color-mix(in srgb,var(--orange-light) 55%,var(--surface))}
+.receipt-product>input[type=checkbox]{width:22px;height:22px;margin:0;accent-color:#578564}
+.receipt-product-edit{width:100%;min-width:0;min-height:48px;display:flex;align-items:center;justify-content:space-between;gap:18px;padding:5px 0;border:0;background:transparent;text-align:left;cursor:pointer}
+.receipt-product-name{min-width:0;flex:1;overflow-wrap:anywhere;color:var(--text);font-size:15px;font-weight:600;line-height:1.3}
+.receipt-product-price{flex:0 0 auto;white-space:nowrap;color:var(--green-deep);font-size:15px;font-weight:700;font-variant-numeric:tabular-nums}
+.receipt-product.needs-review .receipt-product-price{color:#a46b2f;font-size:13px}
+:root[data-theme=dark] .receipt-product.needs-review .receipt-product-price{color:#e8bc78}
+.receipt-products-empty{min-height:130px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;text-align:center;color:var(--text-2);font-size:12px}
+.receipt-products-empty strong{color:var(--text);font-size:14px}
+.receipt-sticky-footer{flex:0 0 auto;padding:13px 24px 17px;border-top:1px solid var(--line);background:var(--surface);box-shadow:0 -8px 26px rgba(0,0,0,.07)}
+.receipt-share-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.receipt-share-heading h3{margin:0;color:var(--text);font-size:14px}
+.receipt-percent-input{height:40px;display:flex;align-items:center;gap:4px;padding:0 9px;border:1px solid var(--line);border-radius:9px;background:var(--surface-soft);color:var(--text);font-size:14px;font-weight:700}
+.receipt-percent-input input{width:42px;height:36px;border:0;outline:0;background:transparent;color:var(--text);text-align:right;font-size:16px;font-weight:700}
+.receipt-percent-presets{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:9px 0}
+.receipt-percent-presets button{min-height:38px;border:1px solid var(--line);border-radius:9px;background:var(--surface-soft);color:var(--text-2);font-size:13px;font-weight:650;cursor:pointer}
+.receipt-percent-presets button.selected{border-color:#68a779;background:var(--green-light);color:var(--green-deep)}
+.receipt-share-summary{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:5px 0 10px;color:var(--text-2);font-size:11px}
+.receipt-share-summary span{display:grid;gap:3px}
+.receipt-share-summary strong{color:var(--text);font-size:15px;font-variant-numeric:tabular-nums}
+.receipt-share-summary span:last-child{text-align:right}
+.receipt-create-debt{width:100%;min-height:50px;border-radius:12px;font-size:15px}
+.receipt-sticky-footer .form-error{margin:0 0 8px!important}
+.receipt-item-edit-backdrop{position:fixed;inset:0;z-index:23;display:grid;place-items:center;padding:16px;background:rgba(8,13,10,.62);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px)}
+.receipt-item-edit{width:min(440px,100%);padding:22px;border:1px solid var(--line);border-radius:18px;background:var(--surface);color:var(--text);box-shadow:0 22px 80px rgba(0,0,0,.38);animation:modal-in .16s ease}
+.receipt-item-edit-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:16px}
+.receipt-item-edit-heading h3{margin:0;color:var(--text);font-size:18px}
+.receipt-item-edit-heading p{margin:5px 0 0;color:var(--text-2);font-size:12px}
+.receipt-item-edit .form-label{margin-bottom:14px;color:var(--text);font-size:13px}
+.receipt-item-edit .form-label input{width:100%;height:48px;margin-top:6px;padding:0 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface-soft);color:var(--text);font-size:16px}
+.receipt-item-edit-actions{display:flex;justify-content:space-between;gap:10px;margin-top:18px}
+.receipt-item-edit-actions .button{min-height:44px;font-size:13px}
+
+@media(max-width:780px){
+  input:not([type=checkbox]):not([type=radio]),select,textarea{font-size:16px!important}
+}
+
+@media(max-width:600px){
+  .receipt-modal-backdrop{display:block;height:100vh;height:100dvh;padding:0;overflow:hidden}
+  .receipt-modal{width:100%;height:100vh;height:100dvh;max-height:none;border:0;border-radius:0;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom);animation:none}
+  .receipt-modal-header{gap:7px 10px;padding:10px 16px 8px}
+  .receipt-modal-title h2{font-size:20px}
+  .receipt-modal-title p{font-size:11px}
+  .receipt-direction{margin:1px 0 0}
+  .receipt-direction button{min-height:42px;padding:0 6px;font-size:12px}
+  .receipt-products-heading{padding:9px 16px 7px}
+  .receipt-products{padding:0 16px 12px}
+  .receipt-product{min-height:58px;padding:5px 9px;gap:9px}
+  .receipt-product-name{font-size:15px}
+  .receipt-product-price{font-size:14px}
+  .receipt-sticky-footer{padding:10px 16px 12px;box-shadow:0 -8px 22px rgba(0,0,0,.09)}
+  .receipt-share-heading h3{font-size:13px}
+  .receipt-percent-presets{gap:6px;margin:7px 0}
+  .receipt-percent-presets button{min-height:36px}
+  .receipt-share-summary{padding:3px 0 8px;font-size:10px}
+  .receipt-share-summary strong{font-size:14px}
+  .receipt-create-debt{min-height:48px}
+  .receipt-meta-details>div{grid-template-columns:1fr}
+  .receipt-item-edit{padding:19px}
+}
+
+@media(prefers-reduced-motion:reduce){
+  .receipt-modal,.receipt-item-edit{animation:none}
+}

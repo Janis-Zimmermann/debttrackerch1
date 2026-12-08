@@ -2,15 +2,15 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import {
   ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Camera, Check, ChevronDown, CircleHelp,
-  CalendarDays, Download, FileImage, FileText, HandCoins, Home, LogOut, Moon, Pencil, Plus, Search, Settings,
+  CalendarDays, Download, FileImage, FileText, HandCoins, Home, LogOut, Moon, Plus, Search, Settings,
   ShieldCheck, Sun, Users, Wallet, X,
 } from 'lucide-react'
 import { createWorker } from 'tesseract.js'
 import { supabase } from './lib/supabase'
 import type { Debt, ExternalContact, Payment, PrivateExternalDebt } from './lib/types'
 import {
-  analyzeReceipt, calculateShareCents, formatSharePercent, parseShareBasisPoints,
-  type ReceiptItem,
+  analyzeReceipt, analyzeReceiptWords, calculateSelectedShareAmounts, calculateShareCents, parseShareBasisPoints,
+  type ReceiptItem, type ReceiptOCRWord,
 } from './lib/receipt'
 import { centsToDecimal, parseCents } from './lib/installments'
 import InstallmentsPage from './components/InstallmentsPage'
@@ -293,14 +293,13 @@ function App() {
     )) return 'Wähle mindestens ein Produkt mit gültigem Betrag, Namen und Menge.'
     if (request.recipientType === 'friend' && !friendIds.includes(request.friendId)) return 'Wähle einen verknüpften DebtTracker-Freund.'
     if (request.recipientType === 'external' && !request.externalContactId && !request.externalContactName.trim()) return 'Gib den Namen der externen Person oder Organisation ein.'
-    const withShares = request.items.map((item) => {
+    const shareAmounts = calculateSelectedShareAmounts(request.items, request.globalShareBasisPoints)
+    const withShares = request.items.map((item, index) => {
       const basisPoints = item.shareBasisPoints ?? request.globalShareBasisPoints
       return {
         ...item,
         shareBasisPoints: item.selected ? basisPoints : null,
-        shareAmountCents: item.selected && item.amountCents !== null
-          ? calculateShareCents(item.amountCents, basisPoints)
-          : 0,
+        shareAmountCents: shareAmounts[index],
       }
     })
     const debtCents = withShares.filter((item) => item.selected).reduce((sum, item) => sum + (item.shareAmountCents ?? 0), 0)
@@ -803,15 +802,17 @@ function ReceiptsPage({ friends, externalContacts, scanRequest, onScanRequestHan
   const [externalContactDescription, setExternalContactDescription] = useState('')
   const [direction, setDirection] = useState<'owe' | 'owed'>('owed')
   const [globalShareInput, setGlobalShareInput] = useState('50')
-  const [shareDrafts, setShareDrafts] = useState<Record<string, string>>({})
   const [merchantName, setMerchantName] = useState('')
   const [purchasedOn, setPurchasedOn] = useState('')
   const [totalInput, setTotalInput] = useState('')
-  const [editingItems, setEditingItems] = useState<Set<string>>(new Set())
+  const [editingItemId, setEditingItemId] = useState<string | null>(null)
+  const [itemNameDraft, setItemNameDraft] = useState('')
+  const [itemPriceDraft, setItemPriceDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const fileRef = useRef<HTMLInputElement>(null)
   const savingRef = useRef(false)
+  const editingItemIdRef = useRef<string | null>(null)
 
   useEffect(() => {
     if (scanRequest > 0) {
@@ -819,6 +820,28 @@ function ReceiptsPage({ friends, externalContacts, scanRequest, onScanRequestHan
       onScanRequestHandled()
     }
   }, [onScanRequestHandled, scanRequest])
+
+  useEffect(() => {
+    if (!modalOpen) return
+    const scrollY = window.scrollY
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || savingRef.current) return
+      if (editingItemIdRef.current) {
+        editingItemIdRef.current = null
+        setEditingItemId(null)
+      } else {
+        setModalOpen(false)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown)
+      document.body.style.overflow = previousOverflow
+      window.scrollTo(0, scrollY)
+    }
+  }, [modalOpen])
 
   const scan = async (file?: File) => {
     if (!file) return
@@ -830,14 +853,26 @@ function ReceiptsPage({ friends, externalContacts, scanRequest, onScanRequestHan
     try {
       const worker = await createWorker('deu+eng')
       try {
-        const result = await worker.recognize(file)
-        const analysis = analyzeReceipt(result.data.text)
+        const result = await worker.recognize(file, {}, { blocks: true })
+        const words: ReceiptOCRWord[] = (result.data.blocks ?? []).flatMap((block) =>
+          block.paragraphs.flatMap((paragraph) => paragraph.lines.flatMap((line) =>
+            line.words.map((word) => ({
+              text: word.text,
+              confidence: word.confidence,
+              bbox: word.bbox,
+            })),
+          )),
+        )
+        const analysis = words.length
+          ? analyzeReceiptWords(words, result.data.text)
+          : analyzeReceipt(result.data.text)
         setText(result.data.text)
         setItems(analysis.items)
         setMerchantName(analysis.merchantName)
         setPurchasedOn(analysis.purchasedOn || new Date().toISOString().slice(0, 10))
         setTotalInput(analysis.totalCents === null ? '' : formatSignedCents(analysis.totalCents))
-        setEditingItems(new Set(analysis.items.filter((item) => item.kind === 'review').map((item) => item.id)))
+        setEditingItemId(null)
+        editingItemIdRef.current = null
         setModalOpen(true)
       } finally { await worker.terminate() }
     } catch (reason) {
@@ -845,26 +880,70 @@ function ReceiptsPage({ friends, externalContacts, scanRequest, onScanRequestHan
     } finally { setBusy(false) }
   }
   const globalBasisPoints = parseShareBasisPoints(globalShareInput)
-  const effectiveBasisPoints = (item: ReceiptItem) => {
-    const draft = shareDrafts[item.id]
-    return draft !== undefined ? (draft.trim() ? parseShareBasisPoints(draft) : globalBasisPoints) : item.shareBasisPoints ?? globalBasisPoints
-  }
   const selectedProductCents = items.filter((item) => item.selected)
     .reduce((sum, item) => sum + (item.amountCents ?? 0), 0)
-  const shareCents = items.filter((item) => item.selected)
-    .reduce((sum, item) => sum + (item.amountCents === null || effectiveBasisPoints(item) === null
-      ? 0
-      : calculateShareCents(item.amountCents, effectiveBasisPoints(item)!)), 0)
+  const selectedItems = items.filter((item) => item.selected)
+  const shareCents = globalBasisPoints === null
+    ? 0
+    : calculateShareCents(selectedProductCents, globalBasisPoints)
+  const editingItem = items.find((item) => item.id === editingItemId) ?? null
+  const selectedItemsAreValid = selectedItems.length > 0 && selectedItems.every((item) =>
+    item.amountCents !== null && item.description.trim() && Number(item.quantity) > 0)
+
   const updateItem = (itemId: string, update: Partial<ReceiptItem>) => {
     setItems((current) => current.map((item) => item.id === itemId ? { ...item, ...update } : item))
   }
+
+  const openItemEditor = (item: ReceiptItem) => {
+    editingItemIdRef.current = item.id
+    setEditingItemId(item.id)
+    setItemNameDraft(item.description)
+    setItemPriceDraft(item.amountCents === null ? '' : formatSignedCents(item.amountCents))
+    setError('')
+  }
+
+  const closeItemEditor = () => {
+    editingItemIdRef.current = null
+    setEditingItemId(null)
+  }
+
+  const saveItemEdit = () => {
+    if (!editingItem) return
+    const name = itemNameDraft.trim()
+    const parsedPrice = parseSignedCents(itemPriceDraft)
+    if (!name || parsedPrice === null) {
+      setError('Bitte gib einen Produktnamen und einen gültigen Preis ein.')
+      return
+    }
+    if (editingItem.kind !== 'discount' && parsedPrice < 0) {
+      setError('Ein Produktpreis darf nicht negativ sein. Für Rabatte verwende den Rabattposten.')
+      return
+    }
+    const amountCents = editingItem.kind === 'discount' ? -Math.abs(parsedPrice) : parsedPrice
+    updateItem(editingItem.id, {
+      description: name,
+      amountCents,
+      unitPriceCents: editingItem.quantity === '1' ? Math.abs(amountCents) : editingItem.unitPriceCents,
+      selected: true,
+      kind: editingItem.kind === 'review' ? 'product' : editingItem.kind,
+    })
+    closeItemEditor()
+    setError('')
+  }
+
+  const removeItem = (itemId: string) => {
+    setItems((current) => current.filter((item) => item.id !== itemId))
+    closeItemEditor()
+  }
+
   const addManualItem = () => {
     const id = crypto.randomUUID()
-    setItems((current) => [...current, {
+    const item: ReceiptItem = {
       id, description: '', quantity: '1', unitPriceCents: null, amountCents: null,
-      selected: true, shareBasisPoints: null, kind: 'review',
-    }])
-    setEditingItems((current) => new Set(current).add(id))
+      selected: false, shareBasisPoints: null, kind: 'review',
+    }
+    setItems((current) => [...current, item])
+    openItemEditor(item)
   }
   const submitItems = async () => {
     if (savingRef.current) return
@@ -872,12 +951,16 @@ function ReceiptsPage({ friends, externalContacts, scanRequest, onScanRequestHan
     setBusy(true); setError('')
     try {
       const parsedTotal = parseSignedCents(totalInput)
-      const selectedItems = items.filter((item) => item.selected)
-      if (selectedItems.some((item) => {
-        const basisPoints = effectiveBasisPoints(item)
-        return basisPoints === null || basisPoints < 0 || basisPoints > 10000
-      })) {
-        setError('Bitte prüfe den globalen und die individuellen Prozentanteile (0 bis 100 %).')
+      if (!file) {
+        setError('Bitte wähle zuerst einen Kassenzettel aus.')
+        return
+      }
+      if (!selectedItemsAreValid) {
+        setError('Wähle mindestens ein geprüftes Produkt mit gültigem Preis aus.')
+        return
+      }
+      if (globalBasisPoints === null) {
+        setError('Gib einen Anteil zwischen 0 und 100 % ein.')
         return
       }
       const failure = await onSave({
@@ -887,58 +970,204 @@ function ReceiptsPage({ friends, externalContacts, scanRequest, onScanRequestHan
         externalContactName,
         externalContactDescription,
         direction,
-        globalShareBasisPoints: globalBasisPoints ?? -1,
+        globalShareBasisPoints: globalBasisPoints,
         merchantName,
         purchasedOn,
         totalCents: parsedTotal !== null && parsedTotal >= 0 ? parsedTotal : null,
         extractedText: text,
-        file: file!,
+        file,
         items,
       })
       if (failure) setError(failure)
-      else { setModalOpen(false); setItems([]); setText(''); setFile(null); setError('') }
+      else {
+        setModalOpen(false)
+        setItems([])
+        setText('')
+        setFile(null)
+        setError('')
+      }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Die Belege konnten nicht gespeichert werden.')
     } finally { savingRef.current = false; setBusy(false) }
   }
-  return <div className="subpage"><div className="subpage-heading"><div><div className="eyebrow">LOKALE TEXTERKENNUNG</div><h1>Kassenbelege</h1><p>Erkenne Artikel direkt auf deinem Gerät – ohne kostenpflichtige KI-API.</p></div></div>
-    <div className="receipts-grid"><div className="content-card scan-card"><div className="scan-icon"><FileImage size={22} /></div><h2>Beleg scannen</h2><p>Fotografiere einen Beleg oder wähle ein Bild aus. Die Texterkennung läuft lokal im Browser.</p><input ref={fileRef} className="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={(event) => { const selectedFile = event.currentTarget.files?.[0]; event.currentTarget.value = ''; void scan(selectedFile) }} /><div className="scan-actions"><button className="button button-primary" onClick={() => fileRef.current?.click()} disabled={busy}>{busy ? 'Wird erkannt …' : <><Camera size={16} /> Foto aufnehmen / Bild wählen</>}</button></div><div className="privacy-note"><ShieldCheck size={16} /> Das Bild wird nicht an einen OCR-Dienst hochgeladen.</div>{busy && <p className="ocr-progress">Der Beleg wird lokal analysiert …</p>}{error && <p className="form-error" role="alert">{error}</p>}</div>
-      <div className="content-card receipt-result"><div className="section-heading"><div><h2>Erkannter Text</h2><p>Der OCR-Text bleibt auf diesem Gerät und kann überprüft werden.</p></div></div><textarea value={text} onChange={(event) => setText(event.target.value)} placeholder="Nach dem Scannen erscheint der erkannte Text hier …" /><div className="receipt-footer"><span>{text ? `${text.trim().split(/\s+/).length} Wörter erkannt` : 'Noch kein Beleg gescannt'}</span><button className="button button-secondary" disabled={!text.trim() || busy} onClick={() => { const result = analyzeReceipt(text); setItems(result.items); setMerchantName(result.merchantName); setPurchasedOn(result.purchasedOn || new Date().toISOString().slice(0, 10)); setTotalInput(result.totalCents === null ? '' : formatSignedCents(result.totalCents)); setModalOpen(true) }}>Artikel erneut erkennen</button></div></div></div>
-    {modalOpen && <div className="modal-backdrop receipt-modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setModalOpen(false) }}>
-      <section className="modal-card receipt-modal" role="dialog" aria-modal="true" aria-labelledby="receipt-modal-title">
-        <div className="modal-heading"><div><div className="eyebrow">BELEG AUFTEILEN</div><h2 id="receipt-modal-title">Kassenzettel aufteilen</h2><p>{file?.name ?? 'Beleg'} · OCR wird nur lokal verarbeitet</p></div><button type="button" className="icon-button" onClick={() => setModalOpen(false)} aria-label="Schliessen" disabled={busy}><X size={18} /></button></div>
-        <div className="direction-toggle"><button type="button" className={direction === 'owe' ? 'selected' : ''} onClick={() => setDirection('owe')}><ArrowUpRight size={15} /> Ich schulde jemandem</button><button type="button" className={direction === 'owed' ? 'selected' : ''} onClick={() => setDirection('owed')}><ArrowDownLeft size={15} /> Jemand schuldet mir</button></div>
-        <div className="receipt-recipient">
-          <div className="receipt-recipient-tabs"><button type="button" className={recipientType === 'friend' ? 'selected' : ''} onClick={() => setRecipientType('friend')}>DebtTracker-Freund</button><button type="button" className={recipientType === 'external' ? 'selected' : ''} onClick={() => setRecipientType('external')}>Externe Person / Organisation</button></div>
-          {recipientType === 'friend' ? friends.length
-            ? <label className="form-label">Person<select className="friend-select" value={friendId} onChange={(event) => setFriendId(event.target.value)}><option value="">Freund auswählen</option>{friends.map((friend) => <option key={friend.id} value={friend.id}>{friend.name}</option>)}</select></label>
-            : <div className="feature-notice"><Users size={16} /><span>Du hast noch keine Freunde verknüpft. <button type="button" className="text-button" onClick={onGoFriends}>Freund hinzufügen →</button></span></div>
-            : <><label className="form-label">Gespeicherter Kontakt<select className="friend-select" value={externalContactId || 'new'} onChange={(event) => { const value = event.target.value; setExternalContactId(value === 'new' ? '' : value); const contact = externalContacts.find((entry) => entry.id === value); if (contact) { setExternalContactName(contact.name); setExternalContactDescription(contact.description) } else { setExternalContactName(''); setExternalContactDescription('') } }}><option value="new">Neue externe Person oder Organisation</option>{externalContacts.map((contact) => <option key={contact.id} value={contact.id}>{contact.name}</option>)}</select></label>{!externalContactId && <div className="receipt-external-fields"><label className="form-label">Name<input maxLength={120} value={externalContactName} onChange={(event) => setExternalContactName(event.target.value)} placeholder="z. B. Mama, Steueramt, Bank" /></label><label className="form-label">Beschreibung (optional)<input maxLength={240} value={externalContactDescription} onChange={(event) => setExternalContactDescription(event.target.value)} placeholder="Zusätzliche Notiz" /></label></div>}</>}
-        </div>
-        <div className="receipt-meta-fields"><label className="form-label">Geschäft / Belegname<input maxLength={120} value={merchantName} onChange={(event) => setMerchantName(event.target.value)} placeholder="Nicht sicher erkannt" /></label><label className="form-label">Belegdatum<input type="date" value={purchasedOn} onChange={(event) => setPurchasedOn(event.target.value)} required /></label></div>
-        <div className="receipt-products-heading"><div><h3>Erkannte Produkte</h3><p>Prüfe alle Positionen; unsichere Erkennungen sind nicht vorausgewählt.</p></div><button type="button" className="button button-secondary" onClick={addManualItem}><Plus size={14} /> Produkt hinzufügen</button></div>
-        <div className="receipt-products">{items.map((item) => {
-          const isEditing = editingItems.has(item.id)
-          const percent = effectiveBasisPoints(item)
-          const amount = item.amountCents === null ? 0 : item.amountCents
-          const itemShare = item.selected && percent !== null ? calculateShareCents(amount, percent) : 0
-          return <article className={`receipt-product ${item.kind === 'review' ? 'needs-review' : ''}`} key={item.id}>
-            <input type="checkbox" checked={item.selected} aria-label={`${item.description || 'Produkt'} auswählen`} onChange={(event) => updateItem(item.id, { selected: event.target.checked })} />
-            <div className="receipt-product-main">{isEditing
-              ? <div className="receipt-product-editor"><input aria-label="Produktname" value={item.description} onChange={(event) => updateItem(item.id, { description: event.target.value })} placeholder="Produktname" /><div><label>Menge<input inputMode="decimal" value={item.quantity} onChange={(event) => updateItem(item.id, { quantity: event.target.value })} /></label><label>Einzelpreis CHF<input type="number" step="0.01" min="0" value={item.unitPriceCents === null ? '' : centsToDecimal(item.unitPriceCents)} onChange={(event) => updateItem(item.id, { unitPriceCents: parseCents(event.target.value) })} /></label><label>Gesamt CHF<input type="number" step="0.01" value={item.amountCents === null ? '' : formatSignedCents(item.amountCents)} onChange={(event) => updateItem(item.id, { amountCents: parseSignedCents(event.target.value) })} /></label><label>Einzelanteil %<input inputMode="decimal" value={shareDrafts[item.id] ?? (item.shareBasisPoints === null ? '' : formatSharePercent(item.shareBasisPoints))} onChange={(event) => { const value = event.target.value; setShareDrafts((current) => ({ ...current, [item.id]: value })); updateItem(item.id, { shareBasisPoints: value.trim() ? parseShareBasisPoints(value) : null }) }} placeholder={globalBasisPoints === null ? 'Global' : formatSharePercent(globalBasisPoints)} /></label></div></div>
-              : <><strong>{item.description || 'Unbenanntes Produkt'}</strong><small>{item.quantity} × {item.unitPriceCents === null ? 'Preis prüfen' : money(item.unitPriceCents / 100)}{item.kind === 'discount' ? ' · Rabatt' : item.kind === 'review' ? ' · Bitte prüfen' : ''}</small></>}
+
+  const openTextAnalysis = () => {
+    const analysis = analyzeReceipt(text)
+    setItems(analysis.items)
+    setMerchantName(analysis.merchantName)
+    setPurchasedOn(analysis.purchasedOn || new Date().toISOString().slice(0, 10))
+    setTotalInput(analysis.totalCents === null ? '' : formatSignedCents(analysis.totalCents))
+    setModalOpen(true)
+  }
+
+  const selectedPerson = recipientType === 'friend'
+    ? friendId ? `friend:${friendId}` : ''
+    : externalContactId ? `contact:${externalContactId}` : 'external:new'
+
+  const selectPerson = (value: string) => {
+    if (!value) {
+      setRecipientType('friend')
+      setFriendId('')
+      setExternalContactId('')
+      setExternalContactName('')
+      setExternalContactDescription('')
+      return
+    }
+    if (value.startsWith('friend:')) {
+      setRecipientType('friend')
+      setFriendId(value.slice('friend:'.length))
+      setExternalContactId('')
+      return
+    }
+    setRecipientType('external')
+    setFriendId('')
+    if (value.startsWith('contact:')) {
+      const id = value.slice('contact:'.length)
+      const contact = externalContacts.find((entry) => entry.id === id)
+      setExternalContactId(id)
+      setExternalContactName(contact?.name ?? '')
+      setExternalContactDescription(contact?.description ?? '')
+    } else {
+      setExternalContactId('')
+      setExternalContactName('')
+      setExternalContactDescription('')
+    }
+  }
+  return <div className="subpage">
+    <div className="subpage-heading"><div><div className="eyebrow">LOKALE TEXTERKENNUNG</div><h1>Kassenbelege</h1><p>Erkenne Artikel kostenlos und lokal auf diesem Gerät.</p></div></div>
+    <div className="receipts-grid">
+      <div className="content-card scan-card">
+        <div className="scan-icon"><FileImage size={22} /></div>
+        <h2>Beleg scannen</h2>
+        <p>Fotografiere einen Beleg oder wähle ein Bild aus. Das Bild wird nicht an einen OCR-Dienst hochgeladen.</p>
+        <input ref={fileRef} className="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={(event) => {
+          const selectedFile = event.currentTarget.files?.[0]
+          event.currentTarget.value = ''
+          void scan(selectedFile)
+        }} />
+        <div className="scan-actions"><button className="button button-primary" onClick={() => fileRef.current?.click()} disabled={busy}>
+          {busy ? 'Wird erkannt …' : <><Camera size={16} /> Foto aufnehmen / Bild wählen</>}
+        </button></div>
+        <div className="privacy-note"><ShieldCheck size={16} /> Kostenlos · lokal verarbeitet · privat</div>
+        {busy && <p className="ocr-progress">Der Beleg wird lokal analysiert …</p>}
+        {error && !modalOpen && <p className="form-error" role="alert">{error}</p>}
+      </div>
+      <div className="content-card receipt-result">
+        <div className="section-heading"><div><h2>Erkannter Text</h2><p>Bei Bedarf kontrollieren und erneut einlesen.</p></div></div>
+        <details className="receipt-ocr-details">
+          <summary>{text ? `${text.trim().split(/\s+/).length} Wörter erkannt` : 'OCR-Text ansehen oder bearbeiten'}</summary>
+          <textarea value={text} onChange={(event) => setText(event.target.value)} placeholder="Nach dem Scannen erscheint der erkannte Text hier …" />
+          <button className="button button-secondary" disabled={!text.trim() || busy} onClick={openTextAnalysis}>Artikel erneut erkennen</button>
+        </details>
+      </div>
+    </div>
+    {modalOpen && <div className="modal-backdrop receipt-modal-backdrop" onMouseDown={(event) => {
+      if (event.target === event.currentTarget && !busy) setModalOpen(false)
+    }}>
+      <section className="receipt-modal" role="dialog" aria-modal="true" aria-labelledby="receipt-modal-title">
+        <header className="receipt-modal-header">
+          <div className="receipt-modal-title">
+            <h2 id="receipt-modal-title">Kassenzettel</h2>
+            <p>{file?.name ?? 'Beleg'} · OCR bleibt auf diesem Gerät</p>
+          </div>
+          <button type="button" className="icon-button" onClick={() => setModalOpen(false)} aria-label="Schliessen" disabled={busy}><X size={18} /></button>
+          <div className="direction-toggle receipt-direction">
+            <button type="button" className={direction === 'owe' ? 'selected' : ''} onClick={() => setDirection('owe')}>Ich schulde</button>
+            <button type="button" className={direction === 'owed' ? 'selected' : ''} onClick={() => setDirection('owed')}>Mir wird geschuldet</button>
+          </div>
+          <label className="form-label receipt-person-picker">Person auswählen
+            <select className="friend-select" value={selectedPerson} onChange={(event) => selectPerson(event.target.value)}>
+              <option value="">Person auswählen</option>
+              {friends.length > 0 && <optgroup label="DebtTracker-Freunde">{friends.map((friend) =>
+                <option key={friend.id} value={`friend:${friend.id}`}>{friend.name}</option>)}</optgroup>}
+              {externalContacts.length > 0 && <optgroup label="Externe Kontakte">{externalContacts.map((contact) =>
+                <option key={contact.id} value={`contact:${contact.id}`}>{contact.name}</option>)}</optgroup>}
+              <option value="external:new">Andere Person …</option>
+            </select>
+          </label>
+          {recipientType === 'external' && !externalContactId && <label className="form-label receipt-external-name">Name
+            <input maxLength={120} value={externalContactName} onChange={(event) => setExternalContactName(event.target.value)} placeholder="Name der Person oder Organisation" />
+          </label>}
+          {recipientType === 'friend' && friends.length === 0 && <div className="receipt-no-friends">
+            Keine Freunde verknüpft. <button type="button" className="text-button" onClick={onGoFriends}>Freund hinzufügen</button>
+          </div>}
+          <details className="receipt-meta-details">
+            <summary>Belegdetails</summary>
+            <div>
+              <label className="form-label">Geschäft / Belegname
+                <input maxLength={120} value={merchantName} onChange={(event) => setMerchantName(event.target.value)} placeholder="Optional" />
+              </label>
+              <label className="form-label">Belegdatum
+                <input type="date" value={purchasedOn} onChange={(event) => setPurchasedOn(event.target.value)} />
+              </label>
+              <label className="form-label">Belegsumme (CHF)
+                <input inputMode="decimal" value={totalInput} onChange={(event) => setTotalInput(event.target.value)} placeholder="Nicht erkannt" />
+              </label>
+              {recipientType === 'external' && externalContactId && <p className="receipt-contact-note">{externalContactDescription}</p>}
+              {recipientType === 'external' && !externalContactId && <label className="form-label">Notiz (optional)
+                <input maxLength={240} value={externalContactDescription} onChange={(event) => setExternalContactDescription(event.target.value)} placeholder="Zusätzliche Notiz" />
+              </label>}
             </div>
-            <div className="receipt-product-value"><strong>{item.amountCents === null ? '—' : money(item.amountCents / 100)}</strong>{item.selected && <small>Anteil {money(itemShare / 100)}</small>}</div>
-            <button type="button" className="icon-button receipt-item-action" aria-label={isEditing ? 'Bearbeitung abschliessen' : 'Produkt bearbeiten'} onClick={() => setEditingItems((current) => { const next = new Set(current); if (next.has(item.id)) next.delete(item.id); else next.add(item.id); return next })}><Pencil size={15} /></button>
-            <button type="button" className="icon-button receipt-item-action" aria-label="Produkt entfernen" onClick={() => { setItems((current) => current.filter((entry) => entry.id !== item.id)); setEditingItems((current) => { const next = new Set(current); next.delete(item.id); return next }) }}><X size={15} /></button>
-          </article>
-        })}</div>
-        <section className="receipt-allocation"><div><div><h3>Aufteilung</h3><p>Der Anteil der ausgewählten Person</p></div><label className="receipt-percent-input"><input inputMode="decimal" aria-label="Globaler Anteil in Prozent" value={globalShareInput} onChange={(event) => setGlobalShareInput(event.target.value)} /><span>%</span></label></div><div className="receipt-percent-presets">{[25, 50, 75, 100].map((value) => <button type="button" key={value} className={globalShareInput === String(value) ? 'selected' : ''} onClick={() => setGlobalShareInput(String(value))}>{value}%</button>)}</div></section>
-        <div className="receipt-meta-fields receipt-totals-input"><label className="form-label">Kassenzettel gesamt (CHF)<input inputMode="decimal" value={totalInput} onChange={(event) => setTotalInput(event.target.value)} placeholder="Nicht erkannt" /></label><label className="form-label">Ausgewählte Produkte (CHF)<output>{money(selectedProductCents / 100)}</output></label></div>
-        <div className="receipt-live-summary"><span>Kassenzettel gesamt <strong>{parseSignedCents(totalInput) === null ? 'Nicht erkannt' : money((parseSignedCents(totalInput) ?? 0) / 100)}</strong></span><span>Ausgewählte Produkte <strong>{money(selectedProductCents / 100)}</strong></span><span>Berechneter Anteil <strong>{money(shareCents / 100)}</strong></span></div>
-        {error && <p className="form-error" role="alert">{error}</p>}
-        <div className="receipt-submit"><button className="button button-primary" disabled={busy || shareCents <= 0 || !items.some((item) => item.selected) || (recipientType === 'friend' ? !friendId : !externalContactId && !externalContactName.trim())} onClick={() => void submitItems()}>{busy ? 'Wird gespeichert …' : 'Schuld erstellen'}</button></div>
+          </details>
+        </header>
+        <div className="receipt-products-heading">
+          <div><h3>Produkte <span>{items.length}</span></h3><p>{selectedItems.length} ausgewählt</p></div>
+          <button type="button" className="button button-secondary" onClick={addManualItem}><Plus size={15} /> Hinzufügen</button>
+        </div>
+        <div className="receipt-products">
+          {items.length > 0 ? items.map((item) => (
+            <div className={`receipt-product ${item.kind === 'review' ? 'needs-review' : ''}`} key={item.id}>
+              <input type="checkbox" checked={item.selected} aria-label={`${item.description || 'Produkt'} auswählen`} onChange={(event) =>
+                updateItem(item.id, { selected: event.target.checked })} />
+              <button type="button" className="receipt-product-edit" onClick={() => openItemEditor(item)}>
+                <span className="receipt-product-name">{item.kind === 'discount' ? `Rabatt · ${item.description}` : item.description || 'Unbenanntes Produkt'}</span>
+                <span className="receipt-product-price">{item.amountCents === null ? 'Prüfen' : money(item.amountCents / 100)}</span>
+              </button>
+            </div>
+          )) : <div className="receipt-products-empty">
+            <strong>Keine sicheren Produkte erkannt</strong>
+            <span>Füge eine Position manuell hinzu oder prüfe den OCR-Text.</span>
+          </div>}
+        </div>
+        <footer className="receipt-sticky-footer">
+          <div className="receipt-share-heading">
+            <h3>Wie viel wird übernommen?</h3>
+            <label className="receipt-percent-input"><input inputMode="decimal" aria-label="Anteil in Prozent" value={globalShareInput} onChange={(event) => setGlobalShareInput(event.target.value)} /><span>%</span></label>
+          </div>
+          <div className="receipt-percent-presets">{[25, 50, 75, 100].map((value) =>
+            <button type="button" key={value} className={globalShareInput === String(value) ? 'selected' : ''} onClick={() => setGlobalShareInput(String(value))}>{value}%</button>)}</div>
+          <div className="receipt-share-summary">
+            <span>Ausgewählte Positionen <strong>{money(selectedProductCents / 100)}</strong></span>
+            <span>Dein Anteil <strong>{money(shareCents / 100)}</strong></span>
+          </div>
+          {error && <p className="form-error" role="alert">{error}</p>}
+          <button className="button button-primary receipt-create-debt" disabled={
+            busy || !file || !selectedItemsAreValid || globalBasisPoints === null || shareCents <= 0
+            || (recipientType === 'friend' ? !friendId : !externalContactId && !externalContactName.trim())
+          } onClick={() => void submitItems()}>{busy ? 'Wird gespeichert …' : 'Schuld erstellen'}</button>
+        </footer>
       </section>
+      {editingItem && <div className="receipt-item-edit-backdrop" onMouseDown={(event) => {
+        if (event.target === event.currentTarget) closeItemEditor()
+      }}>
+        <section className="receipt-item-edit" role="dialog" aria-modal="true" aria-labelledby="receipt-item-edit-title">
+          <div className="receipt-item-edit-heading">
+            <div><h3 id="receipt-item-edit-title">Produkt bearbeiten</h3><p>{editingItem.kind === 'review' ? 'Bitte prüfe Name und Preis.' : 'Name oder Preis anpassen.'}</p></div>
+            <button type="button" className="icon-button" onClick={closeItemEditor} aria-label="Bearbeitung schliessen"><X size={18} /></button>
+          </div>
+          <label className="form-label">Produktname
+            <input maxLength={100} value={itemNameDraft} onChange={(event) => setItemNameDraft(event.target.value)} placeholder="Produktname" />
+          </label>
+          <label className="form-label">Preis (CHF)
+            <input inputMode="decimal" value={itemPriceDraft} onChange={(event) => setItemPriceDraft(event.target.value)} placeholder="z. B. 4.95" />
+          </label>
+          {error && <p className="form-error" role="alert">{error}</p>}
+          <div className="receipt-item-edit-actions">
+            <button type="button" className="button button-secondary" onClick={() => removeItem(editingItem.id)}>Produkt entfernen</button>
+            <button type="button" className="button button-primary" onClick={saveItemEdit}>Übernehmen</button>
+          </div>
+        </section>
+      </div>}
     </div>}
   </div>
 }
