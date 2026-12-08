@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import {
   ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Camera, Check, ChevronDown, CircleHelp,
-  CalendarDays, Download, FileImage, FileText, HandCoins, Home, LogOut, Moon, Plus, Search, Settings,
+  CalendarDays, Download, FileImage, FileText, HandCoins, Home, LogOut, Moon, MoreHorizontal, Plus, Search, Settings,
   ShieldCheck, Sun, Users, Wallet, X,
 } from 'lucide-react'
 import { createWorker } from 'tesseract.js'
@@ -93,6 +93,7 @@ function App() {
   const [notice, setNotice] = useState('')
   const [friendIds, setFriendIds] = useState<string[]>([])
   const [friendNames, setFriendNames] = useState<Record<string, string>>({})
+  const [friendAliases, setFriendAliases] = useState<Record<string, string>>({})
   const [profileName, setProfileName] = useState('')
   const [invitations, setInvitations] = useState<FriendInvitationSummary[]>([])
   const [createdInviteLink, setCreatedInviteLink] = useState('')
@@ -176,6 +177,7 @@ function App() {
         setExternalContacts([])
         setFriendIds([])
         setFriendNames({})
+        setFriendAliases({})
         setProfileName('')
         setInvitations([])
       }
@@ -238,10 +240,20 @@ function App() {
       const ids = (links ?? []).map((link) => link.user_a === user.id ? link.user_b : link.user_a)
       setFriendIds(ids)
       if (ids.length) {
-        const { data: profiles, error: profilesError } = await client.from('profiles').select('id,display_name').in('id', ids)
+        const [profilesResult, aliasesResult] = await Promise.all([
+          client.from('profiles').select('id,display_name').in('id', ids),
+          client.from('friend_aliases').select('friend_id,display_name').eq('owner_id', user.id).in('friend_id', ids),
+        ])
         if (!active) return
-        if (profilesError) setNotice(`Profile konnten nicht geladen werden: ${profilesError.message}`)
-        else setFriendNames(Object.fromEntries((profiles ?? []).map((profile) => [profile.id, profile.display_name])))
+        if (profilesResult.error) setNotice(`Profile konnten nicht geladen werden: ${profilesResult.error.message}`)
+        else setFriendNames((current) => ({ ...current, ...Object.fromEntries((profilesResult.data ?? []).map((profile) => [profile.id, profile.display_name])) }))
+        if (aliasesResult.error) {
+          setFriendAliases({})
+          setNotice(`Eigene Freundesnamen konnten nicht geladen werden: ${aliasesResult.error.message}`)
+        }
+        else setFriendAliases(Object.fromEntries((aliasesResult.data ?? []).map((alias) => [alias.friend_id, alias.display_name])))
+      } else {
+        setFriendAliases({})
       }
       const { data: invites, error: invitesError } = await client.from('friend_invitations')
         .select('id,invitee_email,status,expires_at,created_at,declined_at').eq('inviter_id', user.id).order('created_at', { ascending: false })
@@ -251,8 +263,10 @@ function App() {
     }
     void loadFriends()
     const channel = client.channel(`friends-${user.id}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'friendships' }, () => { void loadFriends() })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'friend_invitations' }, () => { void loadFriends() })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'friendships', filter: `user_a=eq.${user.id}` }, () => { void loadFriends() })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'friendships', filter: `user_b=eq.${user.id}` }, () => { void loadFriends() })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'friend_invitations', filter: `inviter_id=eq.${user.id}` }, () => { void loadFriends() })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'friend_aliases', filter: `owner_id=eq.${user.id}` }, () => { void loadFriends() })
       .subscribe((status) => {
         if (status === 'CHANNEL_ERROR' && active) setNotice('Freundesliste konnte nicht live synchronisiert werden.')
       })
@@ -318,10 +332,14 @@ function App() {
     })
     return result
   }, [debts, privateExternalDebts, user])
-  const personNames = useMemo(() => ({
+  const displayFriendNames = useMemo(() => ({
     ...friendNames,
+    ...Object.fromEntries(Object.entries(friendAliases).map(([id, alias]) => [id, alias || friendNames[id] || 'DebtTracker-Nutzer'])),
+  }), [friendAliases, friendNames])
+  const personNames = useMemo(() => ({
+    ...displayFriendNames,
     ...Object.fromEntries(externalContacts.map((contact) => [`external:${contact.id}`, contact.name])),
-  }), [externalContacts, friendNames])
+  }), [displayFriendNames, externalContacts])
   const personTotals = useMemo(() => {
     const balances = new Map<string, { owed: number; owe: number }>()
     debts.filter((debt) => debt.status === 'confirmed').forEach((debt) => {
@@ -579,6 +597,62 @@ function App() {
     return null
   }
 
+  const saveFriendAlias = async (friendId: string, value: string): Promise<string | null> => {
+    if (!supabase || !user) return 'Bitte melde dich erneut an.'
+    if (!friendIds.includes(friendId)) return 'Dieser Nutzer ist nicht mehr mit dir verknüpft.'
+    const alias = value.trim()
+    if (alias.length > 80) return 'Der eigene Name darf höchstens 80 Zeichen lang sein.'
+    try {
+      const result = alias
+        ? await supabase.from('friend_aliases').upsert({
+          owner_id: user.id,
+          friend_id: friendId,
+          display_name: alias,
+          updated_at: new Date().toISOString(),
+        }, { onConflict: 'owner_id,friend_id' })
+        : await supabase.from('friend_aliases').delete().eq('owner_id', user.id).eq('friend_id', friendId)
+      if (result.error) {
+        const message = result.error.code === '42P01' || result.error.code === 'PGRST205'
+          ? 'Die Freundesnamen-Datenbank ist noch nicht eingerichtet. Führe die Migration 20261213000000_friend_aliases_and_removal.sql aus.'
+          : `Eigener Name konnte nicht gespeichert werden: ${result.error.message}`
+        return message
+      }
+      setFriendAliases((current) => {
+        const next = { ...current }
+        if (alias) next[friendId] = alias
+        else delete next[friendId]
+        return next
+      })
+      setNotice(alias ? 'Eigener Freundesname gespeichert.' : 'Eigener Name zurückgesetzt.')
+      return null
+    } catch (reason) {
+      return `Eigener Name konnte nicht gespeichert werden: ${reason instanceof Error ? reason.message : String(reason)}`
+    }
+  }
+
+  const removeFriend = async (friendId: string): Promise<string | null> => {
+    if (!supabase || !user) return 'Bitte melde dich erneut an.'
+    try {
+      const { error } = await supabase.rpc('remove_friend', { p_friend_id: friendId })
+      if (error) {
+        const message = error.code === 'PGRST202' || error.code === '42883'
+          ? 'Die Freundesverwaltung ist noch nicht eingerichtet. Führe die Migration 20261213000000_friend_aliases_and_removal.sql aus.'
+          : `Freund konnte nicht entfernt werden: ${error.message}`
+        return message
+      }
+      setFriendIds((current) => current.filter((id) => id !== friendId))
+      setFriendAliases((current) => {
+        const next = { ...current }
+        delete next[friendId]
+        return next
+      })
+      setNotice('Freund entfernt. Vorhandene Schulden und Zahlungen bleiben erhalten.')
+      return null
+    } catch (reason) {
+      return `Freund konnte nicht entfernt werden: ${reason instanceof Error ? reason.message : String(reason)}`
+    }
+  }
+
   const sendFriendInvite = async (): Promise<string | null> => {
     if (!supabase) return 'Supabase ist nicht konfiguriert.'
     if (!user) return 'Bitte melde dich an, bevor du eine Einladung erstellst.'
@@ -676,10 +750,18 @@ function App() {
       const ids = (links ?? []).map((link) => link.user_a === user.id ? link.user_b : link.user_a)
       setFriendIds(ids)
       if (ids.length) {
-        const { data: profiles, error: profilesError } = await client.from('profiles').select('id,display_name').in('id', ids)
-        if (profilesError) setNotice(`Freundschaft bestätigt, aber Namen konnten nicht geladen werden: ${profilesError.message}`)
-        else setFriendNames(Object.fromEntries((profiles ?? []).map((profile) => [profile.id, profile.display_name])))
-      } else setFriendNames({})
+        const [profilesResult, aliasesResult] = await Promise.all([
+          client.from('profiles').select('id,display_name').in('id', ids),
+          client.from('friend_aliases').select('friend_id,display_name').eq('owner_id', user.id).in('friend_id', ids),
+        ])
+        if (profilesResult.error) setNotice(`Freundschaft bestätigt, aber Namen konnten nicht geladen werden: ${profilesResult.error.message}`)
+        else setFriendNames((current) => ({ ...current, ...Object.fromEntries((profilesResult.data ?? []).map((profile) => [profile.id, profile.display_name])) }))
+        if (aliasesResult.error) {
+          setFriendAliases({})
+          setNotice(`Eigene Freundesnamen konnten nicht geladen werden: ${aliasesResult.error.message}`)
+        }
+        else setFriendAliases(Object.fromEntries((aliasesResult.data ?? []).map((alias) => [alias.friend_id, alias.display_name])))
+      } else setFriendAliases({})
     } catch (reason) {
       setIncomingInvitationError(`Einladung konnte nicht verarbeitet werden: ${reason instanceof Error ? reason.message : String(reason)}`)
     } finally {
@@ -769,16 +851,16 @@ function App() {
         <header className="topbar"><div className="breadcrumb"><span>DebtTracker</span><span className="crumb-slash">/</span><strong>{page}</strong></div><div className="top-actions"><span className="today-label">{new Intl.DateTimeFormat('de-CH', { dateStyle: 'medium' }).format(currentDate)}</span>{installPrompt && <button className="install-button" onClick={installApp}><Download size={15} /> Installieren</button>}<button className="icon-button" aria-label="Design wechseln" onClick={() => setDark(!dark)}>{dark ? <Sun size={18} /> : <Moon size={18} />}</button><span className="top-avatar">{user.email?.slice(0, 1).toUpperCase() ?? 'D'}</span></div></header>
         <div className="page-content">
           {page === 'Übersicht' && <Dashboard debts={debts} userId={user.id} friendNames={personNames} personTotals={personTotals} totals={totals} setPage={setPage} openScanner={openScanner} openCreate={() => { setEditingDebt(null); setModalOpen(true) }} />}
-          {page === 'Schulden' && <><DebtList debts={debts} userId={user.id} friendNames={friendNames} openCreate={() => { setEditingDebt(null); setModalOpen(true) }} onEdit={(debt) => { setEditingDebt(debt); setModalOpen(true) }} onDelete={deleteDebt} updateStatus={updateDebtStatus} recordPayment={recordPayment} /><PrivateExternalDebtsSection debts={privateExternalDebts} contacts={externalContacts} onOpenPlans={() => setPage('Ratenzahlungen')} /></>}
-          {page === 'Ratenzahlungen' && <InstallmentsPage userId={user.id} friends={friendIds.map((id) => ({ id, name: friendNames[id] ?? id }))} debts={debts} externalContacts={externalContacts} privateExternalDebts={privateExternalDebts} />}
-          {page === 'Freunde' && <FriendsPage friendIds={friendIds} friendNames={friendNames} invitations={invitations} inviteLink={createdInviteLink} onInvite={sendFriendInvite} />}
-          {page === 'Belege' && <ReceiptsPage friends={friendIds.map((id) => ({ id, name: friendNames[id] ?? id }))} externalContacts={externalContacts} scanRequest={scanRequest} onScanRequestHandled={() => setScanRequest(0)} onSave={saveReceiptDebts} onGoFriends={() => setPage('Freunde')} />}
+          {page === 'Schulden' && <><DebtList debts={debts} userId={user.id} friendNames={displayFriendNames} openCreate={() => { setEditingDebt(null); setModalOpen(true) }} onEdit={(debt) => { setEditingDebt(debt); setModalOpen(true) }} onDelete={deleteDebt} updateStatus={updateDebtStatus} recordPayment={recordPayment} /><PrivateExternalDebtsSection debts={privateExternalDebts} contacts={externalContacts} onOpenPlans={() => setPage('Ratenzahlungen')} /></>}
+          {page === 'Ratenzahlungen' && <InstallmentsPage userId={user.id} friends={friendIds.map((id) => ({ id, name: displayFriendNames[id] ?? id }))} debts={debts} externalContacts={externalContacts} privateExternalDebts={privateExternalDebts} />}
+          {page === 'Freunde' && <FriendsPage friendIds={friendIds} friendNames={friendNames} friendAliases={friendAliases} invitations={invitations} inviteLink={createdInviteLink} onInvite={sendFriendInvite} onSaveAlias={saveFriendAlias} onRemoveFriend={removeFriend} />}
+          {page === 'Belege' && <ReceiptsPage friends={friendIds.map((id) => ({ id, name: displayFriendNames[id] ?? id }))} externalContacts={externalContacts} scanRequest={scanRequest} onScanRequestHandled={() => setScanRequest(0)} onSave={saveReceiptDebts} onGoFriends={() => setPage('Freunde')} />}
           {page === 'Einstellungen' && <SettingsPage key={profileName} email={user.email ?? ''} profileName={profileName} onSaveName={saveProfileName} dark={dark} setDark={setDark} onExport={exportData} onSignOut={signOut} />}
         </div>
       </main>
       <nav className="mobile-nav" aria-label="Mobile Navigation">{navigation.slice(0, 5).map(({ name, icon: Icon }) => <button key={name} className={page === name ? 'mobile-nav-item active' : 'mobile-nav-item'} onClick={() => setPage(name)}><Icon size={20} /><span>{name === 'Übersicht' ? 'Start' : name === 'Ratenzahlungen' ? 'Raten' : name}</span></button>)}</nav>
       {page === 'Übersicht' && <button className="camera-fab" type="button" onClick={openScanner} aria-label="Kassenzettel scannen"><Camera size={22} strokeWidth={2} /></button>}
-      {modalOpen && <DebtModal friends={friendIds.map((id) => ({ id, name: friendNames[id] ?? id }))} userId={user.id} debt={editingDebt} onClose={() => { setModalOpen(false); setEditingDebt(null) }} onSubmit={createDebt} onGoFriends={() => { setModalOpen(false); setPage('Freunde') }} />}
+      {modalOpen && <DebtModal friends={friendIds.map((id) => ({ id, name: displayFriendNames[id] ?? id }))} userId={user.id} debt={editingDebt} onClose={() => { setModalOpen(false); setEditingDebt(null) }} onSubmit={createDebt} onGoFriends={() => { setModalOpen(false); setPage('Freunde') }} />}
       {(pendingInviteToken || incomingInvitationError) && <FriendInvitationDialog
         invitation={incomingInvitation}
         loading={incomingInvitationLoading}
@@ -824,14 +906,12 @@ function Dashboard({ debts, userId, friendNames, personTotals, totals, setPage, 
   personTotals: [string, { owed: number; owe: number }][]
   setPage: (page: Page) => void; openCreate: () => void; openScanner: () => void
 }) {
-  const pending = debts.filter((debt) => debt.status === 'pending')
   const recent = debts.slice(0, 5)
   return <div className="dashboard-page">
     <div className="welcome-row"><div><div className="eyebrow">DEIN PERSÖNLICHER ÜBERBLICK</div><h1>Alles im Blick.</h1><p>Schulden fair festhalten. Freundschaften entspannt halten.</p></div><button className="button button-primary" onClick={openCreate}><Plus size={17} /> Neue Schuld erfassen</button></div>
     <section className="balance-grid">
       <article className="balance-card balance-green"><div className="balance-top"><span className="balance-label">Mir wird geschuldet</span><span className="balance-icon"><ArrowDownLeft size={18} /></span></div><strong>{money(totals.owed)}</strong><small>Bestätigte offene Beträge</small><div className="balance-spark spark-green"><i /><i /><i /><i /><i /><i /><i /><i /><i /><i /></div></article>
       <article className="balance-card balance-orange"><div className="balance-top"><span className="balance-label">Ich schulde</span><span className="balance-icon"><ArrowUpRight size={18} /></span></div><strong>{money(totals.owe)}</strong><small>Bestätigte offene Beträge</small><div className="balance-spark spark-orange"><i /><i /><i /><i /><i /><i /><i /><i /><i /><i /></div></article>
-      <article className="balance-card balance-dark"><div className="balance-top"><span className="balance-label">Ausstehende Bestätigung</span><span className="balance-icon"><ArrowLeftRight size={18} /></span></div><strong>{pending.length.toString().padStart(2, '0')} <em>offen</em></strong><small>Warten auf Antwort</small><button className="balance-link" onClick={() => setPage('Schulden')}>Alle ansehen <span>→</span></button></article>
     </section>
     <section className="dashboard-lower">
       <div className="content-card transactions-card"><div className="section-heading"><div><h2>Letzte Aktivitäten</h2><p>Deine aktuellsten Schulden und Updates</p></div><button className="text-button" onClick={() => setPage('Schulden')}>Alle anzeigen <span>→</span></button></div>
@@ -967,16 +1047,22 @@ function DebtModal({ friends, userId, debt, onClose, onSubmit, onGoFriends }: {
   </form></div>
 }
 
-function FriendsPage({ friendIds, friendNames, invitations, inviteLink, onInvite }: {
+function FriendsPage({ friendIds, friendNames, friendAliases, invitations, inviteLink, onInvite, onSaveAlias, onRemoveFriend }: {
   friendIds: string[]
   friendNames: Record<string, string>
+  friendAliases: Record<string, string>
   invitations: FriendInvitationSummary[]
   inviteLink: string
   onInvite: () => Promise<string | null>
+  onSaveAlias: (friendId: string, alias: string) => Promise<string | null>
+  onRemoveFriend: (friendId: string) => Promise<string | null>
 }) {
   const [copied, setCopied] = useState(false)
   const [busy, setBusy] = useState(false)
   const [inviteError, setInviteError] = useState('')
+  const [openFriendMenu, setOpenFriendMenu] = useState<string | null>(null)
+  const [renamingFriendId, setRenamingFriendId] = useState<string | null>(null)
+  const [removingFriendId, setRemovingFriendId] = useState<string | null>(null)
   const [now, setNow] = useState(0)
   useEffect(() => {
     const initialTimer = window.setTimeout(() => setNow(Date.now()), 0)
@@ -1014,10 +1100,116 @@ function FriendsPage({ friendIds, friendNames, invitations, inviteLink, onInvite
     return 'Die Einladung ist nicht mehr aktiv.'
   }
   return <div className="subpage"><div className="subpage-heading"><div><div className="eyebrow">GEMEINSAM ÜBERSICHT BEHALTEN</div><h1>Freunde</h1><p>Verknüpfe dich mit den Menschen, mit denen du Ausgaben teilst.</p></div></div><div className="friends-layout"><div className="content-card invite-card"><div className="friends-illustration"><Users size={25} /></div><h2>Freund einladen</h2><p>Erstelle einen persönlichen Link und teile ihn direkt. Eine Anmeldung ist zum Annehmen erforderlich; der Link ist 7 Tage gültig.</p><form className="invite-form invite-form-link-only" onSubmit={submit}><button className="button button-primary" disabled={busy}>{busy ? 'Wird erstellt …' : <><Plus size={16} /> Einladungslink erstellen</>}</button></form>{inviteError && <p className="form-error" role="alert">{inviteError}</p>}{inviteLink && <div className="invite-link-box"><strong>Einladungslink</strong><input readOnly value={inviteLink} /><button className="button button-secondary" onClick={copyLink}>{copied ? 'Kopiert!' : 'Link kopieren'}</button><a className="button button-secondary whatsapp-link" href={`https://wa.me/?text=${encodeURIComponent(inviteLink)}`} target="_blank" rel="noreferrer">Über WhatsApp teilen</a></div>}<div className="feature-notice"><ShieldCheck size={17} /><span>Der Link enthält ein zufälliges Geheimnis; nur dessen Hash wird gespeichert. Er kann einmalig angenommen werden.</span></div></div>
-    <div className="content-card friends-list-card"><div className="section-heading"><div><h2>Deine Freunde</h2><p>{friendIds.length} verknüpft</p></div></div>{friendIds.length ? friendIds.map((id) => <div key={id} className="friend-row"><span className="profile-avatar">{(friendNames[id] ?? '?').slice(0, 1).toUpperCase()}</span><div><strong>{friendNames[id] || 'DebtTracker-Nutzer'}</strong><small>Gemeinsame Schulden möglich</small></div><Check size={16} /></div>) : <div className="friends-list-empty">Noch keine Freunde verknüpft.</div>}<div className="section-heading invite-list-heading"><div><h2>Einladungen</h2><p>Gesendete Einladungen</p></div></div>{invitations.length ? invitations.map((invite) => {
+    <div className="content-card friends-list-card"><div className="section-heading"><div><h2>Deine Freunde</h2><p>{friendIds.length} verknüpft</p></div></div>{friendIds.length ? friendIds.map((id) => {
+      const officialName = friendNames[id] || 'DebtTracker-Nutzer'
+      const displayName = friendAliases[id] || officialName
+      return <div key={id} className="friend-row"><span className="profile-avatar">{displayName.slice(0, 1).toUpperCase()}</span><div><strong>{displayName}</strong><small>Gemeinsame Schulden möglich</small></div><div className="friend-row-menu"><button type="button" className="icon-button" aria-label={`Aktionen für ${displayName}`} aria-haspopup="menu" aria-expanded={openFriendMenu === id} onClick={() => setOpenFriendMenu((current) => current === id ? null : id)}><MoreHorizontal size={19} /></button>{openFriendMenu === id && <div className="friend-actions-menu" role="menu"><button type="button" role="menuitem" onClick={() => { setRenamingFriendId(id); setOpenFriendMenu(null) }}>Umbenennen</button><button type="button" role="menuitem" onClick={() => { setRemovingFriendId(id); setOpenFriendMenu(null) }}>Freund entfernen</button></div>}</div></div>
+    }) : <div className="friends-list-empty">Noch keine Freunde verknüpft.</div>}<div className="section-heading invite-list-heading"><div><h2>Einladungen</h2><p>Gesendete Einladungen</p></div></div>{invitations.length ? invitations.map((invite) => {
       const status = invitationStatus(invite)
       return <div key={invite.id} className="invite-row"><div><strong>{invite.invitee_email ?? 'Einladungslink'}</strong><small>{invitationDescription(invite, status)}</small></div><StatusPill status={status} /></div>
-    }) : <div className="friends-list-empty">Noch keine Einladungen.</div>}</div></div></div>
+    }) : <div className="friends-list-empty">Noch keine Einladungen.</div>}</div></div>
+    {renamingFriendId && <FriendAliasDialog
+      key={renamingFriendId}
+      officialName={friendNames[renamingFriendId] || 'DebtTracker-Nutzer'}
+      currentAlias={friendAliases[renamingFriendId] ?? ''}
+      onSave={(alias) => onSaveAlias(renamingFriendId, alias)}
+      onClose={() => setRenamingFriendId(null)}
+    />}
+    {removingFriendId && <RemoveFriendDialog
+      friendName={friendAliases[removingFriendId] || friendNames[removingFriendId] || 'DebtTracker-Nutzer'}
+      onConfirm={async () => {
+        const error = await onRemoveFriend(removingFriendId)
+        if (!error) setRemovingFriendId(null)
+        return error
+      }}
+      onClose={() => setRemovingFriendId(null)}
+    />}
+  </div>
+}
+
+function FriendAliasDialog({ officialName, currentAlias, onSave, onClose }: {
+  officialName: string
+  currentAlias: string
+  onSave: (alias: string) => Promise<string | null>
+  onClose: () => void
+}) {
+  const [alias, setAlias] = useState(currentAlias)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const save = async (value: string) => {
+    setBusy(true)
+    setError('')
+    try {
+      const message = await onSave(value)
+      if (message) setError(message)
+      else onClose()
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <div className="modal-backdrop" onMouseDown={(event) => {
+    if (event.target === event.currentTarget && !busy) onClose()
+  }}>
+    <form className="modal-card friend-edit-modal" onSubmit={(event) => { event.preventDefault(); void save(alias) }}>
+      <div className="modal-heading">
+        <div><div className="eyebrow">PRIVATER ANZEIGENAME</div><h2>Freund umbenennen</h2></div>
+        <button type="button" className="icon-button" aria-label="Schliessen" disabled={busy} onClick={onClose}><X size={18} /></button>
+      </div>
+      <p>Offizieller Name: <strong>{officialName}</strong></p>
+      <label className="form-label">Mein Name für diese Person
+        <input value={alias} onChange={(event) => setAlias(event.target.value)} maxLength={80} placeholder={officialName} autoFocus />
+      </label>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <div className="modal-foot">
+        <button type="button" className="button button-secondary" disabled={busy || !currentAlias} onClick={() => void save('')}>Zurücksetzen</button>
+        <div className="friend-dialog-actions">
+          <button type="button" className="button button-secondary" disabled={busy} onClick={onClose}>Abbrechen</button>
+          <button className="button button-primary" disabled={busy}>{busy ? 'Speichern …' : 'Speichern'}</button>
+        </div>
+      </div>
+    </form>
+  </div>
+}
+
+function RemoveFriendDialog({ friendName, onConfirm, onClose }: {
+  friendName: string
+  onConfirm: () => Promise<string | null>
+  onClose: () => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const confirm = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      const message = await onConfirm()
+      if (message) setError(message)
+      else onClose()
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <div className="modal-backdrop" onMouseDown={(event) => {
+    if (event.target === event.currentTarget && !busy) onClose()
+  }}>
+    <form className="modal-card friend-edit-modal" onSubmit={(event) => void confirm(event)}>
+      <div className="modal-heading">
+        <div><div className="eyebrow">FREUNDSCHAFT VERWALTEN</div><h2>Freund entfernen?</h2></div>
+        <button type="button" className="icon-button" aria-label="Schliessen" disabled={busy} onClick={onClose}><X size={18} /></button>
+      </div>
+      <p><strong>{friendName}</strong> wird aus beiden Freundeslisten entfernt. Bestehende Schulden und Zahlungshistorien bleiben unverändert.</p>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <div className="modal-foot">
+        <button type="button" className="button button-secondary" disabled={busy} onClick={onClose}>Abbrechen</button>
+        <button className="button button-primary" disabled={busy}>{busy ? 'Entfernen …' : 'Freund entfernen'}</button>
+      </div>
+    </form>
+  </div>
 }
 
 function FriendInvitationDialog({ invitation, loading, error, busy, onAccept, onDecline, onClose }: {
