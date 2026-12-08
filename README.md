@@ -19,16 +19,17 @@ Vite zeigt die lokale Adresse an (standardmässig `http://localhost:5173`). Ohne
 2. Öffne **SQL Editor** und führe zuerst `supabase/migrations/20261208000000_initial_schema.sql` aus. Für bestehende Installationen, bei denen diese Migration bereits ausgeführt wurde, diesen Schritt nicht wiederholen.
 3. Führe anschliessend einmal `supabase/migrations/20261209000000_installment_plans.sql` aus. Sie ergänzt Ratenpläne, Zahlungstermine und bestätigungspflichtige Planänderungen; bestehende Schulden und Zahlungen werden nicht gelöscht.
 4. Führe danach einmal `supabase/migrations/20261210000000_external_contacts_and_receipts.sql` aus. Diese additive Migration ergänzt private externe Kontakte und Ratenpläne, Belegpositionen sowie die abgesicherten RPCs und RLS-Regeln. Sie verlangt, dass die Ratenplan-Migration bereits angewendet wurde, und löscht oder überschreibt keine bestehenden Datensätze.
-5. Öffne **Project Settings → API** und kopiere die **Project URL** sowie den öffentlichen **anon/publishable key**. Verwende niemals den `service_role`-Schlüssel im Browser.
-6. Kopiere `.env.example` nach `.env.local` und trage Werte ein:
+5. Führe einmal `supabase/migrations/20261211000000_invitation_acceptance_flow.sql` aus. Sie ergänzt die ausdrückliche Annahme/Ablehnung von Einladungen und schränkt den direkten Zugriff auf Einladungstoken ein; vorhandene Schulden und Einladungen bleiben erhalten.
+6. Öffne **Project Settings → API** und kopiere die **Project URL** sowie den öffentlichen **anon/publishable key**. Verwende niemals den `service_role`-Schlüssel im Browser.
+7. Kopiere `.env.example` nach `.env.local` und trage Werte ein:
 
    ```env
    VITE_SUPABASE_URL=https://dein-projekt.supabase.co
    VITE_SUPABASE_ANON_KEY=dein-anon-oder-publishable-key
    ```
 
-7. Unter **Authentication → URL Configuration** `http://localhost:5173` als Site URL und `http://localhost:5173/**` als erlaubte Redirect-URL eintragen. Das ist nötig, damit E-Mail-Bestätigung und Freundeseinladungen zur App zurückführen.
-8. Starte Vite neu. Anschliessend kannst du ein Konto erstellen. Neue Konten benötigen gegebenenfalls die E-Mail-Bestätigung, die in Supabase Authentication konfiguriert ist.
+8. Unter **Authentication → URL Configuration** die tatsächliche Cloudflare-Live-URL als **Site URL** sowie als erlaubte Redirect-URL (z. B. `https://dein-projekt.pages.dev/**`) eintragen. Für lokale Entwicklung zusätzlich `http://localhost:5173/**` als erlaubte Redirect-URL eintragen. Bestätigungs- und Passwort-Reset-Links kehren zur Origin der App zurück, von der sie angefordert wurden.
+9. Starte Vite neu. Anschliessend kannst du ein Konto erstellen. Neue Konten benötigen gegebenenfalls die E-Mail-Bestätigung, die in Supabase Authentication konfiguriert ist.
 
 Die Datenbank erzwingt private Zugriffe per Row Level Security. Schulden können nur zwischen verknüpften Freunden erstellt werden und zählen erst nach Bestätigung durch die andere Person. Ersteller können ausstehende Schulden bearbeiten oder löschen; bestätigte Beträge sind unveränderlich. Teilzahlungen werden über eine transaktionale Datenbankfunktion protokolliert. Einladungen verfallen nach sieben Tagen und können nur von der eingeladenen E-Mail-Adresse angenommen werden. Die Migration aktiviert Realtime-Synchronisierung für Schulden und Freundschaften.
 
@@ -62,9 +63,10 @@ DebtTracker ist eine statische Vite-App und kann ohne Worker oder kostenpflichti
    ```env
    VITE_SUPABASE_URL=https://dein-projekt.supabase.co
    VITE_SUPABASE_ANON_KEY=dein-anon-oder-publishable-key
+   VITE_PUBLIC_APP_URL=https://dein-projekt.pages.dev
    ```
 
-   Verwende ausschliesslich den öffentlichen anon/publishable Key. Vite bettet `VITE_`-Variablen in das Browser-Bundle ein; sie sind dort nicht geheim. Der `service_role`-Schlüssel gehört niemals in GitHub, Cloudflare Pages oder den Frontend-Code. Der Schutz privater Daten muss durch Supabase Row Level Security erfolgen.
+   `VITE_PUBLIC_APP_URL` ist die kanonische öffentliche Adresse für geteilte Freundeseinladungen. Ersetze den Beispielwert durch die tatsächliche Pages- oder Custom-Domain. Verwende ausschliesslich den öffentlichen anon/publishable Key. Vite bettet `VITE_`-Variablen in das Browser-Bundle ein; sie sind dort nicht geheim. Der `service_role`-Schlüssel gehört niemals in GitHub, Cloudflare Pages oder den Frontend-Code. Der Schutz privater Daten muss durch Supabase Row Level Security erfolgen.
 5. Starte das Deployment. Nach dem ersten erfolgreichen Build erhältst du eine `*.pages.dev`-Adresse.
 6. Ergänze diese Adresse unter **Supabase → Authentication → URL Configuration** als **Site URL** sowie als erlaubte Redirect-URL (z. B. `https://dein-projekt.pages.dev/**`). Aktualisiere die URLs bei einer eigenen Domain entsprechend.
 
@@ -76,5 +78,6 @@ Für spätere Änderungen genügt ein Push auf `main`; Cloudflare Pages baut und
 - `npm.cmd run build` – TypeScript-Prüfung und Produktions-Build
 - `npm.cmd run preview` – Produktions-Build lokal ansehen
 - `npm.cmd run lint` – Oxlint
+- `npm.cmd run test:invitations` – Tests für sichere Einladungs- und Redirect-URLs
 
 In der Windows-Eingabeaufforderung, macOS oder Linux kannst du jeweils `npm` statt `npm.cmd` verwenden.

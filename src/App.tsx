@@ -12,11 +12,28 @@ import {
   analyzeReceipt, analyzeReceiptWords, calculateSelectedShareAmounts, calculateShareCents, parseShareBasisPoints,
   type ReceiptItem, type ReceiptOCRWord,
 } from './lib/receipt'
+import {
+  createAuthRedirectUrl, createInvitationToken, hashInvitationToken, isInvitationToken,
+  pendingInvitationStorageKey, resolvePublicAppOrigin,
+} from './lib/invitations'
 import { centsToDecimal, parseCents } from './lib/installments'
 import InstallmentsPage from './components/InstallmentsPage'
 
 type Page = 'Übersicht' | 'Schulden' | 'Ratenzahlungen' | 'Freunde' | 'Belege' | 'Einstellungen'
 type InstallPrompt = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }> }
+type FriendInvitationSummary = {
+  id: string
+  invitee_email: string
+  status: string
+  expires_at: string
+  created_at: string
+  declined_at: string | null
+}
+type FriendInvitationPreview = {
+  inviter_name: string
+  status: 'pending' | 'expired' | 'accepted' | 'declined' | 'revoked' | 'already_friends'
+  expires_at: string
+}
 type ReceiptSaveRequest = {
   recipientType: 'friend' | 'external'
   friendId: string
@@ -66,16 +83,33 @@ function App() {
   const [externalContacts, setExternalContacts] = useState<ExternalContact[]>([])
   const [loading, setLoading] = useState(Boolean(supabase))
   const [authError, setAuthError] = useState('')
+  const [authMessage, setAuthMessage] = useState('')
   const [authBusy, setAuthBusy] = useState(false)
   const [signUp, setSignUp] = useState(false)
+  const [forgotPassword, setForgotPassword] = useState(false)
+  const [passwordRecovery, setPasswordRecovery] = useState(false)
   const [modalOpen, setModalOpen] = useState(false)
   const [editingDebt, setEditingDebt] = useState<Debt | null>(null)
   const [notice, setNotice] = useState('')
   const [friendIds, setFriendIds] = useState<string[]>([])
   const [friendNames, setFriendNames] = useState<Record<string, string>>({})
   const [profileName, setProfileName] = useState('')
-  const [invitations, setInvitations] = useState<{ id: string; invitee_email: string; status: string; expires_at: string }[]>([])
+  const [invitations, setInvitations] = useState<FriendInvitationSummary[]>([])
   const [createdInviteLink, setCreatedInviteLink] = useState('')
+  const [pendingInviteToken, setPendingInviteToken] = useState<string | null>(() => {
+    const queryToken = new URLSearchParams(window.location.search).get('invite')
+    if (isInvitationToken(queryToken)) return queryToken
+    try {
+      const storedToken = window.localStorage.getItem(pendingInvitationStorageKey)
+      return isInvitationToken(storedToken) ? storedToken : null
+    } catch {
+      return null
+    }
+  })
+  const [incomingInvitation, setIncomingInvitation] = useState<FriendInvitationPreview | null>(null)
+  const [incomingInvitationLoading, setIncomingInvitationLoading] = useState(false)
+  const [incomingInvitationError, setIncomingInvitationError] = useState('')
+  const [invitationActionBusy, setInvitationActionBusy] = useState(false)
   const [installPrompt, setInstallPrompt] = useState<InstallPrompt | null>(null)
   const [scanRequest, setScanRequest] = useState(0)
 
@@ -94,6 +128,33 @@ function App() {
   }, [])
 
   useEffect(() => {
+    const url = new URL(window.location.href)
+    const queryToken = url.searchParams.get('invite')
+    let storedToken: string | null = null
+    try {
+      storedToken = window.localStorage.getItem(pendingInvitationStorageKey)
+    } catch {
+      if (queryToken) setAuthMessage('Die Einladung bleibt in dieser Seite gespeichert, bis du dich angemeldet hast.')
+    }
+
+    const token = queryToken ?? storedToken
+    if (!token) return
+    if (!isInvitationToken(token)) {
+      setIncomingInvitationError('Der Einladungslink ist ungültig.')
+      return
+    }
+    if (queryToken) {
+      try {
+        window.localStorage.setItem(pendingInvitationStorageKey, token)
+        url.searchParams.delete('invite')
+        window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`)
+      } catch {
+        setAuthMessage('Die Einladung bleibt in dieser Seite gespeichert, bis du dich angemeldet hast.')
+      }
+    }
+  }, [pendingInviteToken])
+
+  useEffect(() => {
     if (!supabase) return
     let active = true
     supabase.auth.getSession().then(({ data, error }) => {
@@ -102,7 +163,12 @@ function App() {
       setUser(data.session?.user ? { id: data.session.user.id, email: data.session.user.email } : null)
       setLoading(false)
     })
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'PASSWORD_RECOVERY') setPasswordRecovery(true)
+      if (event === 'SIGNED_OUT') {
+        setPasswordRecovery(false)
+        setIncomingInvitation(null)
+      }
       setUser(session?.user ? { id: session.user.id, email: session.user.email } : null)
       if (!session?.user) {
         setDebts([])
@@ -178,7 +244,7 @@ function App() {
         else setFriendNames(Object.fromEntries((profiles ?? []).map((profile) => [profile.id, profile.display_name])))
       }
       const { data: invites, error: invitesError } = await client.from('friend_invitations')
-        .select('id,invitee_email,status,expires_at').eq('inviter_id', user.id).order('created_at', { ascending: false })
+        .select('id,invitee_email,status,expires_at,created_at,declined_at').eq('inviter_id', user.id).order('created_at', { ascending: false })
       if (!active) return
       if (invitesError) setNotice(`Einladungen konnten nicht geladen werden: ${invitesError.message}`)
       else setInvitations(invites ?? [])
@@ -205,27 +271,37 @@ function App() {
   }, [user])
 
   useEffect(() => {
-    if (!supabase || !user) return
+    if (!supabase || !user || !pendingInviteToken) {
+      return
+    }
     const client = supabase
-    const token = new URLSearchParams(window.location.search).get('invite')
-    if (!token) return
-    const accept = async () => {
+    let active = true
+    setIncomingInvitation(null)
+    setIncomingInvitationError('')
+    setIncomingInvitationLoading(true)
+    const preview = async () => {
       try {
-        const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token))
-        const tokenHash = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
-        const { error } = await client.rpc('accept_friend_invitation', { p_token_hash: tokenHash })
-        if (error) setNotice(`Einladung konnte nicht angenommen werden: ${error.message}`)
-        else { setPage('Freunde'); setNotice('Freundschaft bestätigt. Ihr könnt jetzt gemeinsame Schulden erfassen.') }
+        const tokenHash = await hashInvitationToken(pendingInviteToken)
+        const { data, error } = await client.rpc('preview_friend_invitation', { p_token_hash: tokenHash })
+        if (!active) return
+        if (error) {
+          setIncomingInvitationError(`Einladung konnte nicht geprüft werden: ${error.message}`)
+          return
+        }
+        if (!data) {
+          setIncomingInvitationError('Der Einladungslink ist ungültig oder gehört zu einer anderen E-Mail-Adresse.')
+          return
+        }
+        setIncomingInvitation(data as FriendInvitationPreview)
       } catch (reason) {
-        setNotice(`Einladung konnte nicht geprüft werden: ${reason instanceof Error ? reason.message : String(reason)}`)
+        if (active) setIncomingInvitationError(`Einladung konnte nicht geprüft werden: ${reason instanceof Error ? reason.message : String(reason)}`)
       } finally {
-        const url = new URL(window.location.href)
-        url.searchParams.delete('invite')
-        window.history.replaceState({}, '', url)
+        if (active) setIncomingInvitationLoading(false)
       }
     }
-    void accept()
-  }, [user])
+    void preview()
+    return () => { active = false }
+  }, [user, pendingInviteToken])
 
   const totals = useMemo(() => {
     const result = debts.reduce((summary, debt) => {
@@ -271,16 +347,48 @@ function App() {
     event.preventDefault()
     if (!supabase) return
     setAuthError('')
+    setAuthMessage('')
     setAuthBusy(true)
     const values = new FormData(event.currentTarget)
     const email = String(values.get('email') ?? '')
-    const password = String(values.get('password') ?? '')
-    const result = signUp
-      ? await supabase.auth.signUp({ email, password, options: { emailRedirectTo: window.location.href } })
-      : await supabase.auth.signInWithPassword({ email, password })
-    if (result.error) setAuthError(result.error.message)
-    else if (signUp && !result.data.session) setAuthError('Bitte bestätige deine E-Mail-Adresse über den Link in deinem Posteingang.')
-    setAuthBusy(false)
+    const invitationFromUrl = new URLSearchParams(window.location.search).get('invite')
+    const invitationToken = pendingInviteToken ?? (isInvitationToken(invitationFromUrl) ? invitationFromUrl : null)
+    try {
+      if (passwordRecovery) {
+        const password = String(values.get('password') ?? '')
+        const confirmation = String(values.get('confirmPassword') ?? '')
+        if (password !== confirmation) {
+          setAuthError('Die Passwörter stimmen nicht überein.')
+          return
+        }
+        const { error } = await supabase.auth.updateUser({ password })
+        if (error) setAuthError(error.message)
+        else {
+          setPasswordRecovery(false)
+          setAuthMessage('Dein Passwort wurde geändert.')
+        }
+        return
+      }
+
+      const emailRedirectTo = createAuthRedirectUrl(window.location.origin, invitationToken)
+      if (forgotPassword) {
+        const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: emailRedirectTo })
+        if (error) setAuthError(error.message)
+        else setAuthMessage('Falls ein Konto zu dieser Adresse besteht, erhältst du einen Link zum Zurücksetzen des Passworts.')
+        return
+      }
+
+      const password = String(values.get('password') ?? '')
+      const result = signUp
+        ? await supabase.auth.signUp({ email, password, options: { emailRedirectTo } })
+        : await supabase.auth.signInWithPassword({ email, password })
+      if (result.error) setAuthError(result.error.message)
+      else if (signUp && !result.data.session) setAuthMessage('Bitte bestätige deine E-Mail-Adresse über den Link in deinem Posteingang. Danach kehrst du zu DebtTracker zurück.')
+    } catch (reason) {
+      setAuthError(reason instanceof Error ? reason.message : 'Authentifizierung fehlgeschlagen.')
+    } finally {
+      setAuthBusy(false)
+    }
   }
 
   const saveReceiptDebts = async (request: ReceiptSaveRequest): Promise<string | null> => {
@@ -471,23 +579,98 @@ function App() {
     return null
   }
 
-  const sendFriendInvite = async (email: string) => {
+  const sendFriendInvite = async (email: string): Promise<string | null> => {
     if (!supabase) return 'Supabase ist nicht konfiguriert.'
+    const publicOrigin = resolvePublicAppOrigin(window.location.origin, import.meta.env.VITE_PUBLIC_APP_URL)
+    if (!publicOrigin) {
+      const message = 'Einladungslinks benötigen die öffentliche Website-URL. Setze VITE_PUBLIC_APP_URL auf die Live-URL deiner App.'
+      setNotice(message)
+      return message
+    }
     const client = supabase
-    const tokenBytes = crypto.getRandomValues(new Uint8Array(32))
-    const token = Array.from(tokenBytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
-    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token))
-    const tokenHash = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
-    const { error } = await client.rpc('create_friend_invitation', { p_email: email, p_token_hash: tokenHash })
-    if (error) { setNotice(`Einladung konnte nicht erstellt werden: ${error.message}`); return error.message }
+    try {
+      const token = createInvitationToken()
+      const tokenHash = await hashInvitationToken(token)
+      const { error } = await client.rpc('create_friend_invitation', { p_email: email, p_token_hash: tokenHash })
+      if (error) { setNotice(`Einladung konnte nicht erstellt werden: ${error.message}`); return error.message }
+      const url = new URL('/', publicOrigin)
+      url.searchParams.set('invite', token)
+      setCreatedInviteLink(url.toString())
+      setNotice('Einladungslink erstellt. Er ist 7 Tage gültig.')
+      const refreshed = await client.from('friend_invitations')
+        .select('id,invitee_email,status,expires_at,created_at,declined_at')
+        .eq('inviter_id', user?.id).order('created_at', { ascending: false })
+      if (refreshed.error) setNotice(`Einladung wurde erstellt, Liste konnte aber nicht aktualisiert werden: ${refreshed.error.message}`)
+      else setInvitations(refreshed.data ?? [])
+      return null
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : 'Einladung konnte nicht erstellt werden.'
+      setNotice(message)
+      return message
+    }
+  }
+
+  const clearPendingInvitation = () => {
+    try {
+      window.localStorage.removeItem(pendingInvitationStorageKey)
+    } catch {
+      setNotice('Die Einladung wurde bearbeitet, aber der Browser konnte den gespeicherten Link nicht entfernen.')
+    }
     const url = new URL(window.location.href)
-    url.searchParams.set('invite', token)
-    setCreatedInviteLink(url.toString())
-    setNotice('Einladungslink erstellt. Er ist 7 Tage gültig.')
-    const refreshed = await client.from('friend_invitations').select('id,invitee_email,status,expires_at').eq('inviter_id', user?.id).order('created_at', { ascending: false })
-    if (refreshed.error) setNotice(`Einladung wurde erstellt, Liste konnte aber nicht aktualisiert werden: ${refreshed.error.message}`)
-    else setInvitations(refreshed.data ?? [])
-    return null
+    url.searchParams.delete('invite')
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`)
+    setPendingInviteToken(null)
+    setIncomingInvitation(null)
+    setIncomingInvitationError('')
+  }
+
+  const respondToFriendInvitation = async (accept: boolean) => {
+    if (!supabase || !user || !pendingInviteToken) return
+    setInvitationActionBusy(true)
+    setIncomingInvitationError('')
+    try {
+      const tokenHash = await hashInvitationToken(pendingInviteToken)
+      const client = supabase
+      const { error } = accept
+        ? await client.rpc('accept_friend_invitation', { p_token_hash: tokenHash })
+        : await client.rpc('decline_friend_invitation', { p_token_hash: tokenHash })
+      if (error) {
+        const message = error.message.toLowerCase().includes('expired')
+          ? 'Diese Einladung ist abgelaufen. Bitte lass dir einen neuen Link senden.'
+          : `Einladung konnte nicht ${accept ? 'angenommen' : 'abgelehnt'} werden: ${error.message}`
+        setIncomingInvitationError(message)
+        if (error.message.toLowerCase().includes('expired')) {
+          setIncomingInvitation((current) => current ? { ...current, status: 'expired' } : current)
+        }
+        return
+      }
+
+      clearPendingInvitation()
+      if (!accept) {
+        setNotice('Einladung abgelehnt.')
+        return
+      }
+
+      setPage('Freunde')
+      setNotice('Freundschaft bestätigt. Ihr könnt jetzt gemeinsame Schulden erfassen.')
+      const { data: links, error: linksError } = await client.from('friendships')
+        .select('user_a,user_b').or(`user_a.eq.${user.id},user_b.eq.${user.id}`)
+      if (linksError) {
+        setNotice(`Freundschaft bestätigt, aber die Freundesliste konnte nicht aktualisiert werden: ${linksError.message}`)
+        return
+      }
+      const ids = (links ?? []).map((link) => link.user_a === user.id ? link.user_b : link.user_a)
+      setFriendIds(ids)
+      if (ids.length) {
+        const { data: profiles, error: profilesError } = await client.from('profiles').select('id,display_name').in('id', ids)
+        if (profilesError) setNotice(`Freundschaft bestätigt, aber Namen konnten nicht geladen werden: ${profilesError.message}`)
+        else setFriendNames(Object.fromEntries((profiles ?? []).map((profile) => [profile.id, profile.display_name])))
+      } else setFriendNames({})
+    } catch (reason) {
+      setIncomingInvitationError(`Einladung konnte nicht verarbeitet werden: ${reason instanceof Error ? reason.message : String(reason)}`)
+    } finally {
+      setInvitationActionBusy(false)
+    }
   }
 
   const signOut = async () => {
@@ -518,7 +701,7 @@ function App() {
 
   if (!supabase) return <SetupScreen currentYear={currentDate.getFullYear()} />
   if (loading && !user) return <div className="loading-screen"><div className="brand-mark"><Wallet size={23} /></div><p>DebtTracker wird geladen …</p></div>
-  if (!user) return (
+  if (!user || passwordRecovery) return (
     <div className="auth-page">
       <div className="auth-brand"><Brand /></div>
       <div className="auth-layout">
@@ -535,13 +718,19 @@ function App() {
         </section>
         <form className="auth-card" onSubmit={handleAuth}>
           <div className="auth-card-icon"><Wallet size={22} /></div>
-          <h2>{signUp ? 'Konto erstellen' : 'Schön, dass du da bist'}</h2>
-          <p>{signUp ? 'Erstelle dein kostenloses Konto.' : 'Melde dich an, um fortzufahren.'}</p>
-          <label>E-Mail-Adresse<input name="email" type="email" autoComplete="email" placeholder="du@beispiel.ch" required /></label>
-          <label>Passwort<input name="password" type="password" autoComplete={signUp ? 'new-password' : 'current-password'} minLength={8} placeholder="Mindestens 8 Zeichen" required /></label>
+          <h2>{passwordRecovery ? 'Neues Passwort' : forgotPassword ? 'Passwort zurücksetzen' : signUp ? 'Konto erstellen' : 'Schön, dass du da bist'}</h2>
+          <p>{passwordRecovery ? 'Wähle ein neues Passwort für dein Konto.' : forgotPassword ? 'Wir senden dir einen sicheren Link per E-Mail.' : signUp ? 'Erstelle dein kostenloses Konto.' : 'Melde dich an, um fortzufahren.'}</p>
+          {!passwordRecovery && <label>E-Mail-Adresse<input name="email" type="email" autoComplete="email" placeholder="du@beispiel.ch" required /></label>}
+          {!forgotPassword && <label>{passwordRecovery ? 'Neues Passwort' : 'Passwort'}<input name="password" type="password" autoComplete={signUp || passwordRecovery ? 'new-password' : 'current-password'} minLength={8} placeholder="Mindestens 8 Zeichen" required /></label>}
+          {passwordRecovery && <label>Passwort wiederholen<input name="confirmPassword" type="password" autoComplete="new-password" minLength={8} placeholder="Passwort wiederholen" required /></label>}
+          {pendingInviteToken && !passwordRecovery && <p className="auth-invitation-note">Deine Einladung ist gespeichert. Nach der Anmeldung kannst du sie bestätigen.</p>}
+          {incomingInvitationError && <p className="form-error" role="alert">{incomingInvitationError}</p>}
           {authError && <p className="form-error" role="alert">{authError}</p>}
-          <button className="button button-primary auth-submit" disabled={authBusy}>{authBusy ? 'Einen Moment …' : signUp ? 'Kostenloses Konto erstellen' : 'Anmelden'}<span>→</span></button>
-          <div className="auth-toggle">{signUp ? 'Schon registriert?' : 'Noch kein Konto?'} <button type="button" onClick={() => { setSignUp(!signUp); setAuthError('') }}>{signUp ? 'Anmelden' : 'Konto erstellen'}</button></div>
+          {authMessage && <p className="auth-message" role="status">{authMessage}</p>}
+          <button className="button button-primary auth-submit" disabled={authBusy}>{authBusy ? 'Einen Moment …' : passwordRecovery ? 'Passwort speichern' : forgotPassword ? 'Reset-Link senden' : signUp ? 'Kostenloses Konto erstellen' : 'Anmelden'}<span>→</span></button>
+          {!passwordRecovery && !signUp && !forgotPassword && <button type="button" className="auth-link" onClick={() => { setForgotPassword(true); setAuthError(''); setAuthMessage('') }}>Passwort vergessen?</button>}
+          {forgotPassword && <button type="button" className="auth-link" onClick={() => { setForgotPassword(false); setAuthError(''); setAuthMessage('') }}>Zurück zur Anmeldung</button>}
+          {!forgotPassword && !passwordRecovery && <div className="auth-toggle">{signUp ? 'Schon registriert?' : 'Noch kein Konto?'} <button type="button" onClick={() => { setSignUp(!signUp); setAuthError(''); setAuthMessage('') }}>{signUp ? 'Anmelden' : 'Konto erstellen'}</button></div>}
           <div className="auth-secure"><ShieldCheck size={14} /> Verschlüsselt und sicher mit Supabase</div>
         </form>
       </div>
@@ -576,6 +765,15 @@ function App() {
       <nav className="mobile-nav" aria-label="Mobile Navigation">{navigation.slice(0, 5).map(({ name, icon: Icon }) => <button key={name} className={page === name ? 'mobile-nav-item active' : 'mobile-nav-item'} onClick={() => setPage(name)}><Icon size={20} /><span>{name === 'Übersicht' ? 'Start' : name === 'Ratenzahlungen' ? 'Raten' : name}</span></button>)}</nav>
       {page === 'Übersicht' && <button className="camera-fab" type="button" onClick={openScanner} aria-label="Kassenzettel scannen"><Camera size={22} strokeWidth={2} /></button>}
       {modalOpen && <DebtModal friends={friendIds.map((id) => ({ id, name: friendNames[id] ?? id }))} userId={user.id} debt={editingDebt} onClose={() => { setModalOpen(false); setEditingDebt(null) }} onSubmit={createDebt} onGoFriends={() => { setModalOpen(false); setPage('Freunde') }} />}
+      {(pendingInviteToken || incomingInvitationError) && <FriendInvitationDialog
+        invitation={incomingInvitation}
+        loading={incomingInvitationLoading}
+        error={incomingInvitationError}
+        busy={invitationActionBusy}
+        onAccept={() => void respondToFriendInvitation(true)}
+        onDecline={() => void respondToFriendInvitation(false)}
+        onClose={clearPendingInvitation}
+      />}
       {notice && <div className="toast" role="status">{notice}<button aria-label="Meldung schliessen" onClick={() => setNotice('')}><X size={15} /></button></div>}
     </div>
   )
@@ -641,7 +839,10 @@ function TransactionRow({ debt, userId, friendNames }: { debt: Debt; userId: str
 }
 
 function StatusPill({ status }: { status: string }) {
-  const labels: Record<string, string> = { pending: 'Ausstehend', confirmed: 'Bestätigt', rejected: 'Abgelehnt', paid: 'Bezahlt' }
+  const labels: Record<string, string> = {
+    pending: 'Ausstehend', confirmed: 'Bestätigt', rejected: 'Abgelehnt', paid: 'Bezahlt',
+    accepted: 'Angenommen', declined: 'Abgelehnt', expired: 'Abgelaufen', revoked: 'Widerrufen',
+  }
   return <span className={`status-pill status-${status}`}>{labels[status] ?? status}</span>
 }
 
@@ -755,7 +956,7 @@ function DebtModal({ friends, userId, debt, onClose, onSubmit, onGoFriends }: {
 function FriendsPage({ friendIds, friendNames, invitations, inviteLink, onInvite }: {
   friendIds: string[]
   friendNames: Record<string, string>
-  invitations: { id: string; invitee_email: string; status: string; expires_at: string }[]
+  invitations: FriendInvitationSummary[]
   inviteLink: string
   onInvite: (email: string) => Promise<string | null>
 }) {
@@ -763,6 +964,15 @@ function FriendsPage({ friendIds, friendNames, invitations, inviteLink, onInvite
   const [copied, setCopied] = useState(false)
   const [busy, setBusy] = useState(false)
   const [inviteError, setInviteError] = useState('')
+  const [now, setNow] = useState(0)
+  useEffect(() => {
+    const initialTimer = window.setTimeout(() => setNow(Date.now()), 0)
+    const interval = window.setInterval(() => setNow(Date.now()), 60_000)
+    return () => {
+      window.clearTimeout(initialTimer)
+      window.clearInterval(interval)
+    }
+  }, [])
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     setBusy(true); setInviteError('')
@@ -779,8 +989,71 @@ function FriendsPage({ friendIds, friendNames, invitations, inviteLink, onInvite
     try { await navigator.clipboard.writeText(inviteLink); setCopied(true); setTimeout(() => setCopied(false), 1800) }
     catch { window.open(`https://wa.me/?text=${encodeURIComponent(inviteLink)}`, '_blank', 'noopener,noreferrer') }
   }
+  const invitationStatus = (invitation: FriendInvitationSummary) => invitation.declined_at
+    ? 'declined'
+    : invitation.status === 'pending' && now > 0 && Date.parse(invitation.expires_at) <= now
+      ? 'expired'
+      : invitation.status
+  const invitationDescription = (invitation: FriendInvitationSummary, status: string) => {
+    if (status === 'pending') return `Läuft ab am ${new Intl.DateTimeFormat('de-CH').format(new Date(invitation.expires_at))}`
+    if (status === 'declined') return 'Die Einladung wurde abgelehnt.'
+    if (status === 'accepted') return 'Die Freundschaft wurde bestätigt.'
+    if (status === 'expired') return 'Die Einladung ist abgelaufen.'
+    return 'Die Einladung ist nicht mehr aktiv.'
+  }
   return <div className="subpage"><div className="subpage-heading"><div><div className="eyebrow">GEMEINSAM ÜBERSICHT BEHALTEN</div><h1>Freunde</h1><p>Verknüpfe dich mit den Menschen, mit denen du Ausgaben teilst.</p></div></div><div className="friends-layout"><div className="content-card invite-card"><div className="friends-illustration"><Users size={25} /></div><h2>Freund einladen</h2><p>Teile einen persönlichen Einladungslink. Er läuft nach 7 Tagen ab und kann nur mit der eingeladenen E-Mail-Adresse angenommen werden.</p><form className="invite-form" onSubmit={submit}><label className="form-label">E-Mail-Adresse<input type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="freund@beispiel.ch" required /></label><button className="button button-primary" disabled={busy}>{busy ? 'Wird erstellt …' : <><Plus size={16} /> Einladung erstellen</>}</button></form>{inviteError && <p className="form-error" role="alert">{inviteError}</p>}{inviteLink && <div className="invite-link-box"><strong>Einladungslink</strong><input readOnly value={inviteLink} /><button className="button button-secondary" onClick={copyLink}>{copied ? 'Kopiert!' : 'Link kopieren'}</button><a className="button button-secondary whatsapp-link" href={`https://wa.me/?text=${encodeURIComponent(inviteLink)}`} target="_blank" rel="noreferrer">Über WhatsApp teilen</a></div>}<div className="feature-notice"><ShieldCheck size={17} /><span>Einladungen sind sicher gehasht gespeichert, nur die eingeladene E-Mail kann sie annehmen.</span></div></div>
-    <div className="content-card friends-list-card"><div className="section-heading"><div><h2>Deine Freunde</h2><p>{friendIds.length} verknüpft</p></div></div>{friendIds.length ? friendIds.map((id) => <div key={id} className="friend-row"><span className="profile-avatar">{(friendNames[id] ?? '?').slice(0, 1).toUpperCase()}</span><div><strong>{friendNames[id] || 'DebtTracker-Nutzer'}</strong><small>Gemeinsame Schulden möglich</small></div><Check size={16} /></div>) : <div className="friends-list-empty">Noch keine Freunde verknüpft.</div>}<div className="section-heading invite-list-heading"><div><h2>Offene Einladungen</h2><p>Deine ausstehenden Anfragen</p></div></div>{invitations.filter((invite) => invite.status === 'pending').length ? invitations.filter((invite) => invite.status === 'pending').map((invite) => <div key={invite.id} className="invite-row"><div><strong>{invite.invitee_email}</strong><small>Läuft ab am {new Intl.DateTimeFormat('de-CH').format(new Date(invite.expires_at))}</small></div><StatusPill status="pending" /></div>) : <div className="friends-list-empty">Keine offenen Einladungen.</div>}</div></div></div>
+    <div className="content-card friends-list-card"><div className="section-heading"><div><h2>Deine Freunde</h2><p>{friendIds.length} verknüpft</p></div></div>{friendIds.length ? friendIds.map((id) => <div key={id} className="friend-row"><span className="profile-avatar">{(friendNames[id] ?? '?').slice(0, 1).toUpperCase()}</span><div><strong>{friendNames[id] || 'DebtTracker-Nutzer'}</strong><small>Gemeinsame Schulden möglich</small></div><Check size={16} /></div>) : <div className="friends-list-empty">Noch keine Freunde verknüpft.</div>}<div className="section-heading invite-list-heading"><div><h2>Einladungen</h2><p>Gesendete Einladungen</p></div></div>{invitations.length ? invitations.map((invite) => {
+      const status = invitationStatus(invite)
+      return <div key={invite.id} className="invite-row"><div><strong>{invite.invitee_email}</strong><small>{invitationDescription(invite, status)}</small></div><StatusPill status={status} /></div>
+    }) : <div className="friends-list-empty">Noch keine Einladungen.</div>}</div></div></div>
+}
+
+function FriendInvitationDialog({ invitation, loading, error, busy, onAccept, onDecline, onClose }: {
+    invitation: FriendInvitationPreview | null
+    loading: boolean
+    error: string
+    busy: boolean
+    onAccept: () => void
+    onDecline: () => void
+    onClose: () => void
+}) {
+    const pending = invitation?.status === 'pending'
+    const title = invitation?.status === 'expired' ? 'Einladung abgelaufen' : 'Freundschaftsanfrage'
+    let description = ''
+    if (invitation?.status === 'pending') {
+      description = `${invitation.inviter_name} möchte sich mit dir auf DebtTracker verbinden.`
+    } else if (invitation?.status === 'expired') {
+      description = 'Dieser Einladungslink ist abgelaufen. Bitte lass dir einen neuen Link senden.'
+    } else if (invitation?.status === 'accepted') {
+      description = `Die Einladung von ${invitation.inviter_name} wurde bereits angenommen.`
+    } else if (invitation?.status === 'already_friends') {
+      description = `Du und ${invitation.inviter_name} seid bereits befreundet.`
+    } else if (invitation?.status === 'declined') {
+      description = 'Diese Einladung wurde bereits abgelehnt.'
+    } else if (invitation?.status === 'revoked') {
+      description = 'Diese Einladung wurde widerrufen oder ist nicht mehr verfügbar.'
+    }
+
+    return <div className="modal-backdrop friend-invitation-backdrop" onMouseDown={(event) => {
+      if (event.target === event.currentTarget && !busy) onClose()
+    }}>
+      <section className="modal-card friend-invitation-card" role="dialog" aria-modal="true" aria-labelledby="friend-invitation-title">
+        <div className="modal-heading">
+          <div><div className="eyebrow">FREUNDES-EINLADUNG</div><h2 id="friend-invitation-title">{title}</h2></div>
+          <button type="button" className="icon-button" onClick={onClose} aria-label="Schliessen" disabled={busy}><X size={18} /></button>
+        </div>
+        {loading && <p>Einladung wird sicher geprüft …</p>}
+        {description && <p className="friend-invitation-description">{description}</p>}
+        {pending && <p className="friend-invitation-expiry">Gültig bis {new Intl.DateTimeFormat('de-CH', { dateStyle: 'medium' }).format(new Date(invitation.expires_at))}</p>}
+        {error && <p className="form-error" role="alert">{error}</p>}
+        <div className="modal-foot">
+          {pending && <button type="button" className="button button-secondary" disabled={busy} onClick={onDecline}>Ablehnen</button>}
+          {pending
+            ? <button type="button" className="button button-primary" disabled={busy} onClick={onAccept}>{busy ? 'Wird verarbeitet …' : 'Einladung annehmen'}</button>
+            : <button type="button" className="button button-primary" onClick={onClose}>Schliessen</button>}
+        </div>
+      </section>
+    </div>
 }
 
 function ReceiptsPage({ friends, externalContacts, scanRequest, onScanRequestHandled, onSave, onGoFriends }: {

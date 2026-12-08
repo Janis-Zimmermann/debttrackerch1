@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "test:receipt": "node --experimental-strip-types --test tests/receipt.test.ts",
+    "test:invitations": "node --experimental-strip-types --test tests/invitations.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {
