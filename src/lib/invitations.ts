@@ -1,6 +1,28 @@
 const invitationTokenPattern = /^[a-f0-9]{64}$/
 
 export const pendingInvitationStorageKey = 'debttracker-pending-invitation'
+export const invitationFlowMigration = '20261212000000_link_based_friend_invitations.sql'
+
+export function formatInvitationError(error: { code?: string | null; message: string }): string {
+  const message = error.message.toLowerCase()
+  if (error.code === 'PGRST202' || error.code === '42703' || error.code === '42883'
+      || message.includes('schema cache')) {
+    return `Die Supabase-Einladungsdatenbank ist nicht aktuell. Führe ${invitationFlowMigration} im SQL Editor aus.`
+  }
+  if (error.code === 'PGRST301' || message.includes('authentication') || message.includes('not authenticated')
+      || message.includes('invalid jwt') || message.includes('jwt expired')) {
+    return 'Bitte melde dich erneut an, um diese Einladung zu prüfen.'
+  }
+  if (message.includes('expired')) return 'Diese Einladung ist abgelaufen. Bitte lass dir einen neuen Link senden.'
+  if (message.includes('already used') || message.includes('already accepted')
+      || message.includes('no longer pending') || message.includes('no longer active')) {
+    return 'Dieser Einladungslink wurde bereits verwendet oder widerrufen.'
+  }
+  if (message.includes('invalid') || message.includes('belongs to another account')) {
+    return 'Der Einladungslink ist ungültig oder gehört zu einem anderen Konto.'
+  }
+  return `Datenbankfehler bei der Einladung: ${error.message}`
+}
 
 export function isInvitationToken(value: string | null | undefined): value is string {
   return typeof value === 'string' && invitationTokenPattern.test(value)

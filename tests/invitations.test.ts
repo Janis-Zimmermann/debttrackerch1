@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   createAuthRedirectUrl,
   createInvitationToken,
+  formatInvitationError,
   hashInvitationToken,
   isInvitationToken,
   resolvePublicAppOrigin,
@@ -21,6 +22,16 @@ test('invitation links use the configured public origin and never fall back to l
   assert.equal(resolvePublicAppOrigin('http://debttracker.pages.dev'), null)
   assert.equal(resolvePublicAppOrigin('http://localhost:5173', 'https://debttracker.pages.dev'), 'https://debttracker.pages.dev')
   assert.equal(resolvePublicAppOrigin('https://debttracker.pages.dev'), 'https://debttracker.pages.dev')
+})
+
+test('invitation errors explain migration, expiry, reuse, invalid links, and database failures', () => {
+  assert.match(formatInvitationError({ code: 'PGRST202', message: 'function missing' }), /20261212000000_link_based_friend_invitations\.sql/)
+  assert.match(formatInvitationError({ code: '42703', message: 'column declined_at does not exist' }), /Supabase-Einladungsdatenbank ist nicht aktuell/)
+  assert.match(formatInvitationError({ message: 'Invitation expired' }), /abgelaufen/)
+  assert.match(formatInvitationError({ message: 'Invitation link was already used' }), /bereits verwendet/)
+  assert.match(formatInvitationError({ message: 'Invitation link is invalid' }), /ungültig/)
+  assert.match(formatInvitationError({ message: 'JWT expired' }), /erneut an/)
+  assert.match(formatInvitationError({ code: 'XX000', message: 'connection failed' }), /Datenbankfehler/)
 })
 
 test('invitation tokens are secure random 256-bit hex strings and hash consistently', async () => {

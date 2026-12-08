@@ -20,18 +20,19 @@ Vite zeigt die lokale Adresse an (standardmässig `http://localhost:5173`). Ohne
 3. Führe anschliessend einmal `supabase/migrations/20261209000000_installment_plans.sql` aus. Sie ergänzt Ratenpläne, Zahlungstermine und bestätigungspflichtige Planänderungen; bestehende Schulden und Zahlungen werden nicht gelöscht.
 4. Führe danach einmal `supabase/migrations/20261210000000_external_contacts_and_receipts.sql` aus. Diese additive Migration ergänzt private externe Kontakte und Ratenpläne, Belegpositionen sowie die abgesicherten RPCs und RLS-Regeln. Sie verlangt, dass die Ratenplan-Migration bereits angewendet wurde, und löscht oder überschreibt keine bestehenden Datensätze.
 5. Führe einmal `supabase/migrations/20261211000000_invitation_acceptance_flow.sql` aus. Sie ergänzt die ausdrückliche Annahme/Ablehnung von Einladungen und schränkt den direkten Zugriff auf Einladungstoken ein; vorhandene Schulden und Einladungen bleiben erhalten.
-6. Öffne **Project Settings → API** und kopiere die **Project URL** sowie den öffentlichen **anon/publishable key**. Verwende niemals den `service_role`-Schlüssel im Browser.
-7. Kopiere `.env.example` nach `.env.local` und trage Werte ein:
+6. Führe danach einmal `supabase/migrations/20261212000000_link_based_friend_invitations.sql` aus. Sie behebt die Linkprüfung ohne E-Mail-Bindung, ergänzt bei Bedarf die fehlende `declined_at`-Spalte und lässt bestehende Einladungen/Freundschaften bestehen.
+7. Öffne **Project Settings → API** und kopiere die **Project URL** sowie den öffentlichen **anon/publishable key**. Verwende niemals den `service_role`-Schlüssel im Browser.
+8. Kopiere `.env.example` nach `.env.local` und trage Werte ein:
 
    ```env
    VITE_SUPABASE_URL=https://dein-projekt.supabase.co
    VITE_SUPABASE_ANON_KEY=dein-anon-oder-publishable-key
    ```
 
-8. Unter **Authentication → URL Configuration** die tatsächliche Cloudflare-Live-URL als **Site URL** sowie als erlaubte Redirect-URL (z. B. `https://dein-projekt.pages.dev/**`) eintragen. Für lokale Entwicklung zusätzlich `http://localhost:5173/**` als erlaubte Redirect-URL eintragen. Bestätigungs- und Passwort-Reset-Links kehren zur Origin der App zurück, von der sie angefordert wurden.
-9. Starte Vite neu. Anschliessend kannst du ein Konto erstellen. Neue Konten benötigen gegebenenfalls die E-Mail-Bestätigung, die in Supabase Authentication konfiguriert ist.
+9. Unter **Authentication → URL Configuration** die tatsächliche Cloudflare-Live-URL als **Site URL** sowie als erlaubte Redirect-URL (z. B. `https://dein-projekt.pages.dev/**`) eintragen. Für lokale Entwicklung zusätzlich `http://localhost:5173/**` als erlaubte Redirect-URL eintragen. Bestätigungs- und Passwort-Reset-Links kehren zur Origin der App zurück, von der sie angefordert wurden.
+10. Starte Vite neu. Anschliessend kannst du ein Konto erstellen. Neue Konten benötigen gegebenenfalls die E-Mail-Bestätigung, die in Supabase Authentication konfiguriert ist.
 
-Die Datenbank erzwingt private Zugriffe per Row Level Security. Schulden können nur zwischen verknüpften Freunden erstellt werden und zählen erst nach Bestätigung durch die andere Person. Ersteller können ausstehende Schulden bearbeiten oder löschen; bestätigte Beträge sind unveränderlich. Teilzahlungen werden über eine transaktionale Datenbankfunktion protokolliert. Einladungen verfallen nach sieben Tagen und können nur von der eingeladenen E-Mail-Adresse angenommen werden. Die Migration aktiviert Realtime-Synchronisierung für Schulden und Freundschaften.
+Die Datenbank erzwingt private Zugriffe per Row Level Security. Schulden können nur zwischen verknüpften Freunden erstellt werden und zählen erst nach Bestätigung durch die andere Person. Ersteller können ausstehende Schulden bearbeiten oder löschen; bestätigte Beträge sind unveränderlich. Teilzahlungen werden über eine transaktionale Datenbankfunktion protokolliert. Einladungen verfallen nach sieben Tagen; eingeloggte Personen mit dem Link können ihn einmalig annehmen. Das Token selbst wird nie in der Datenbank gespeichert.
 
 Ratenpläne erreichst du über **Ratenzahlungen**. Gemeinsame Pläne und deren Änderungen benötigen weiterhin die Bestätigung der anderen Person. Für externe Personen oder Organisationen lassen sich private Pläne ohne Konto oder Einladung erstellen; externe Kontakte sind nur für den Besitzer sichtbar. Zahlungen werden ausschliesslich manuell erfasst, als Historie gespeichert und können mit einem Korrekturgrund nachvollziehbar storniert werden. Zukünftige Raten werden nie automatisch als bezahlt verbucht. Die Restschuld gemeinsamer Pläne bleibt mit der bestehenden Schuld verknüpft und wird nicht doppelt gezählt.
 

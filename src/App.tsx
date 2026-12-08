@@ -13,7 +13,7 @@ import {
   type ReceiptItem, type ReceiptOCRWord,
 } from './lib/receipt'
 import {
-  createAuthRedirectUrl, createInvitationToken, hashInvitationToken, isInvitationToken,
+  createAuthRedirectUrl, createInvitationToken, formatInvitationError, hashInvitationToken, isInvitationToken,
   pendingInvitationStorageKey, resolvePublicAppOrigin,
 } from './lib/invitations'
 import { centsToDecimal, parseCents } from './lib/installments'
@@ -23,7 +23,7 @@ type Page = 'Übersicht' | 'Schulden' | 'Ratenzahlungen' | 'Freunde' | 'Belege' 
 type InstallPrompt = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }> }
 type FriendInvitationSummary = {
   id: string
-  invitee_email: string
+  invitee_email: string | null
   status: string
   expires_at: string
   created_at: string
@@ -31,7 +31,7 @@ type FriendInvitationSummary = {
 }
 type FriendInvitationPreview = {
   inviter_name: string
-  status: 'pending' | 'expired' | 'accepted' | 'declined' | 'revoked' | 'already_friends'
+  status: 'pending' | 'expired' | 'accepted' | 'declined' | 'revoked' | 'already_friends' | 'self_invite'
   expires_at: string
 }
 type ReceiptSaveRequest = {
@@ -246,7 +246,7 @@ function App() {
       const { data: invites, error: invitesError } = await client.from('friend_invitations')
         .select('id,invitee_email,status,expires_at,created_at,declined_at').eq('inviter_id', user.id).order('created_at', { ascending: false })
       if (!active) return
-      if (invitesError) setNotice(`Einladungen konnten nicht geladen werden: ${invitesError.message}`)
+      if (invitesError) setNotice(`Einladungen konnten nicht geladen werden: ${formatInvitationError(invitesError)}`)
       else setInvitations(invites ?? [])
     }
     void loadFriends()
@@ -285,16 +285,16 @@ function App() {
         const { data, error } = await client.rpc('preview_friend_invitation', { p_token_hash: tokenHash })
         if (!active) return
         if (error) {
-          setIncomingInvitationError(`Einladung konnte nicht geprüft werden: ${error.message}`)
+          setIncomingInvitationError(formatInvitationError(error))
           return
         }
         if (!data) {
-          setIncomingInvitationError('Der Einladungslink ist ungültig oder gehört zu einer anderen E-Mail-Adresse.')
+          setIncomingInvitationError('Der Einladungslink ist ungültig oder gehört zu keiner aktiven Einladung.')
           return
         }
         setIncomingInvitation(data as FriendInvitationPreview)
       } catch (reason) {
-        if (active) setIncomingInvitationError(`Einladung konnte nicht geprüft werden: ${reason instanceof Error ? reason.message : String(reason)}`)
+        if (active)         setIncomingInvitationError(formatInvitationError({ message: reason instanceof Error ? reason.message : String(reason) }))
       } finally {
         if (active) setIncomingInvitationLoading(false)
       }
@@ -579,8 +579,9 @@ function App() {
     return null
   }
 
-  const sendFriendInvite = async (email: string): Promise<string | null> => {
+  const sendFriendInvite = async (): Promise<string | null> => {
     if (!supabase) return 'Supabase ist nicht konfiguriert.'
+    if (!user) return 'Bitte melde dich an, bevor du eine Einladung erstellst.'
     const publicOrigin = resolvePublicAppOrigin(window.location.origin, import.meta.env.VITE_PUBLIC_APP_URL)
     if (!publicOrigin) {
       const message = 'Einladungslinks benötigen die öffentliche Website-URL. Setze VITE_PUBLIC_APP_URL auf die Live-URL deiner App.'
@@ -591,16 +592,20 @@ function App() {
     try {
       const token = createInvitationToken()
       const tokenHash = await hashInvitationToken(token)
-      const { error } = await client.rpc('create_friend_invitation', { p_email: email, p_token_hash: tokenHash })
-      if (error) { setNotice(`Einladung konnte nicht erstellt werden: ${error.message}`); return error.message }
+      const { error } = await client.rpc('create_friend_invitation', { p_token_hash: tokenHash })
+      if (error) {
+        const message = formatInvitationError(error)
+        setNotice(`Einladung konnte nicht erstellt werden: ${message}`)
+        return message
+      }
       const url = new URL('/', publicOrigin)
       url.searchParams.set('invite', token)
       setCreatedInviteLink(url.toString())
       setNotice('Einladungslink erstellt. Er ist 7 Tage gültig.')
       const refreshed = await client.from('friend_invitations')
         .select('id,invitee_email,status,expires_at,created_at,declined_at')
-        .eq('inviter_id', user?.id).order('created_at', { ascending: false })
-      if (refreshed.error) setNotice(`Einladung wurde erstellt, Liste konnte aber nicht aktualisiert werden: ${refreshed.error.message}`)
+        .eq('inviter_id', user.id).order('created_at', { ascending: false })
+      if (refreshed.error) setNotice(`Einladungslink erstellt, aber die Liste konnte nicht aktualisiert werden: ${formatInvitationError(refreshed.error)}`)
       else setInvitations(refreshed.data ?? [])
       return null
     } catch (reason) {
@@ -625,7 +630,18 @@ function App() {
   }
 
   const respondToFriendInvitation = async (accept: boolean) => {
-    if (!supabase || !user || !pendingInviteToken) return
+    if (!user) {
+      setIncomingInvitationError('Bitte melde dich an, um diese Einladung anzunehmen oder abzulehnen.')
+      return
+    }
+    if (!supabase) {
+      setIncomingInvitationError('Supabase ist nicht konfiguriert. Die Einladung konnte nicht verarbeitet werden.')
+      return
+    }
+    if (!pendingInviteToken) {
+      setIncomingInvitationError('Der Einladungslink ist ungültig oder nicht mehr verfügbar.')
+      return
+    }
     setInvitationActionBusy(true)
     setIncomingInvitationError('')
     try {
@@ -635,11 +651,9 @@ function App() {
         ? await client.rpc('accept_friend_invitation', { p_token_hash: tokenHash })
         : await client.rpc('decline_friend_invitation', { p_token_hash: tokenHash })
       if (error) {
-        const message = error.message.toLowerCase().includes('expired')
-          ? 'Diese Einladung ist abgelaufen. Bitte lass dir einen neuen Link senden.'
-          : `Einladung konnte nicht ${accept ? 'angenommen' : 'abgelehnt'} werden: ${error.message}`
+        const message = formatInvitationError(error)
         setIncomingInvitationError(message)
-        if (error.message.toLowerCase().includes('expired')) {
+        if (message.includes('abgelaufen')) {
           setIncomingInvitation((current) => current ? { ...current, status: 'expired' } : current)
         }
         return
@@ -958,9 +972,8 @@ function FriendsPage({ friendIds, friendNames, invitations, inviteLink, onInvite
   friendNames: Record<string, string>
   invitations: FriendInvitationSummary[]
   inviteLink: string
-  onInvite: (email: string) => Promise<string | null>
+  onInvite: () => Promise<string | null>
 }) {
-  const [email, setEmail] = useState('')
   const [copied, setCopied] = useState(false)
   const [busy, setBusy] = useState(false)
   const [inviteError, setInviteError] = useState('')
@@ -977,9 +990,8 @@ function FriendsPage({ friendIds, friendNames, invitations, inviteLink, onInvite
     event.preventDefault()
     setBusy(true); setInviteError('')
     try {
-      const error = await onInvite(email)
+      const error = await onInvite()
       if (error) setInviteError(error)
-      else setEmail('')
     } catch (reason) {
       setInviteError(reason instanceof Error ? reason.message : String(reason))
     }
@@ -1001,10 +1013,10 @@ function FriendsPage({ friendIds, friendNames, invitations, inviteLink, onInvite
     if (status === 'expired') return 'Die Einladung ist abgelaufen.'
     return 'Die Einladung ist nicht mehr aktiv.'
   }
-  return <div className="subpage"><div className="subpage-heading"><div><div className="eyebrow">GEMEINSAM ÜBERSICHT BEHALTEN</div><h1>Freunde</h1><p>Verknüpfe dich mit den Menschen, mit denen du Ausgaben teilst.</p></div></div><div className="friends-layout"><div className="content-card invite-card"><div className="friends-illustration"><Users size={25} /></div><h2>Freund einladen</h2><p>Teile einen persönlichen Einladungslink. Er läuft nach 7 Tagen ab und kann nur mit der eingeladenen E-Mail-Adresse angenommen werden.</p><form className="invite-form" onSubmit={submit}><label className="form-label">E-Mail-Adresse<input type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="freund@beispiel.ch" required /></label><button className="button button-primary" disabled={busy}>{busy ? 'Wird erstellt …' : <><Plus size={16} /> Einladung erstellen</>}</button></form>{inviteError && <p className="form-error" role="alert">{inviteError}</p>}{inviteLink && <div className="invite-link-box"><strong>Einladungslink</strong><input readOnly value={inviteLink} /><button className="button button-secondary" onClick={copyLink}>{copied ? 'Kopiert!' : 'Link kopieren'}</button><a className="button button-secondary whatsapp-link" href={`https://wa.me/?text=${encodeURIComponent(inviteLink)}`} target="_blank" rel="noreferrer">Über WhatsApp teilen</a></div>}<div className="feature-notice"><ShieldCheck size={17} /><span>Einladungen sind sicher gehasht gespeichert, nur die eingeladene E-Mail kann sie annehmen.</span></div></div>
+  return <div className="subpage"><div className="subpage-heading"><div><div className="eyebrow">GEMEINSAM ÜBERSICHT BEHALTEN</div><h1>Freunde</h1><p>Verknüpfe dich mit den Menschen, mit denen du Ausgaben teilst.</p></div></div><div className="friends-layout"><div className="content-card invite-card"><div className="friends-illustration"><Users size={25} /></div><h2>Freund einladen</h2><p>Erstelle einen persönlichen Link und teile ihn direkt. Eine Anmeldung ist zum Annehmen erforderlich; der Link ist 7 Tage gültig.</p><form className="invite-form invite-form-link-only" onSubmit={submit}><button className="button button-primary" disabled={busy}>{busy ? 'Wird erstellt …' : <><Plus size={16} /> Einladungslink erstellen</>}</button></form>{inviteError && <p className="form-error" role="alert">{inviteError}</p>}{inviteLink && <div className="invite-link-box"><strong>Einladungslink</strong><input readOnly value={inviteLink} /><button className="button button-secondary" onClick={copyLink}>{copied ? 'Kopiert!' : 'Link kopieren'}</button><a className="button button-secondary whatsapp-link" href={`https://wa.me/?text=${encodeURIComponent(inviteLink)}`} target="_blank" rel="noreferrer">Über WhatsApp teilen</a></div>}<div className="feature-notice"><ShieldCheck size={17} /><span>Der Link enthält ein zufälliges Geheimnis; nur dessen Hash wird gespeichert. Er kann einmalig angenommen werden.</span></div></div>
     <div className="content-card friends-list-card"><div className="section-heading"><div><h2>Deine Freunde</h2><p>{friendIds.length} verknüpft</p></div></div>{friendIds.length ? friendIds.map((id) => <div key={id} className="friend-row"><span className="profile-avatar">{(friendNames[id] ?? '?').slice(0, 1).toUpperCase()}</span><div><strong>{friendNames[id] || 'DebtTracker-Nutzer'}</strong><small>Gemeinsame Schulden möglich</small></div><Check size={16} /></div>) : <div className="friends-list-empty">Noch keine Freunde verknüpft.</div>}<div className="section-heading invite-list-heading"><div><h2>Einladungen</h2><p>Gesendete Einladungen</p></div></div>{invitations.length ? invitations.map((invite) => {
       const status = invitationStatus(invite)
-      return <div key={invite.id} className="invite-row"><div><strong>{invite.invitee_email}</strong><small>{invitationDescription(invite, status)}</small></div><StatusPill status={status} /></div>
+      return <div key={invite.id} className="invite-row"><div><strong>{invite.invitee_email ?? 'Einladungslink'}</strong><small>{invitationDescription(invite, status)}</small></div><StatusPill status={status} /></div>
     }) : <div className="friends-list-empty">Noch keine Einladungen.</div>}</div></div></div>
 }
 
@@ -1025,9 +1037,11 @@ function FriendInvitationDialog({ invitation, loading, error, busy, onAccept, on
     } else if (invitation?.status === 'expired') {
       description = 'Dieser Einladungslink ist abgelaufen. Bitte lass dir einen neuen Link senden.'
     } else if (invitation?.status === 'accepted') {
-      description = `Die Einladung von ${invitation.inviter_name} wurde bereits angenommen.`
+      description = `Dieser Link wurde bereits verwendet. Die Freundschaft mit ${invitation.inviter_name} ist bestätigt.`
     } else if (invitation?.status === 'already_friends') {
       description = `Du und ${invitation.inviter_name} seid bereits befreundet.`
+    } else if (invitation?.status === 'self_invite') {
+      description = 'Du kannst deine eigene Einladung nicht annehmen.'
     } else if (invitation?.status === 'declined') {
       description = 'Diese Einladung wurde bereits abgelehnt.'
     } else if (invitation?.status === 'revoked') {
